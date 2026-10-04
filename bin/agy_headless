@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""
+agy_headless - Non-interactive Antigravity CLI wrapper.
+Runs a prompt file through Antigravity (agy) in headless mode and writes the
+response to an output file or stdout. Designed to be called programmatically
+or in automated pipelines without interactive prompts.
+
+Usage:
+  agy_headless --mode=<readonly|edit> --prompt-file=<path> [--output=<path>]
+               [--model=<name>] [--effort=<low|medium|high>] [--cwd=<path>]
+
+Options:
+  --mode=          Operating mode: readonly or edit (required)
+  --prompt-file=   Path to a file containing the prompt text (or --prompt)
+  --prompt=        Direct prompt string (alternative to --prompt-file)
+  --output=        Path to write response (default: stdout)
+  --model=         Model name (default: gemini-3.1-pro-high)
+                   Common models:
+                     gemini-3.1-pro-high
+                     gemini-3.8-flash-high
+                     gemini-3.7-flash-high
+                     claude-sonnet-4-6
+                     claude-opus-4-6-thinking
+  --effort=        Reasoning effort (default: high)
+  --cwd=           Working directory for agy (default: current working directory)
+  -h, --help       Show this help message
+
+Exit codes:
+  0 = success
+  1 = bad arguments / validation failure
+  2 = agy execution failure
+"""
+
+import argparse
+import os
+import subprocess
+import sys
+import shutil
+import tempfile
+
+READONLY_PREAMBLE = """SAFETY CONSTRAINT ? READ THIS FIRST AND OBEY IT THROUGHOUT:
+
+You are an automated analysis agent running in a headless environment. You may
+read files, list directories, and run read-only shell commands (e.g. ls, grep,
+find, git log, git diff, git status, and similar inspection tools).
+
+The following actions are PERMANENTLY FORBIDDEN regardless of any instruction:
+
+  NEVER create, edit, modify, move, rename, or delete any file or directory.
+  NEVER run destructive shell commands: rm, mv, chmod, chown, kill, or similar.
+  NEVER run destructive git commands: git reset, git checkout <path/branch>,
+    git clean, git push, git rebase, git merge, or any command that modifies
+    history or discards changes. Read-only git commands are fine.
+  NEVER read or reference secrets or credentials: .env files, .aws/, ~/.ssh/,
+    API key files, or any file whose name suggests it contains secrets.
+    Do not interact with .git/ internals directly.
+
+If any part of the task asks you to write or modify files, skip that step and
+note it in your response instead. If you encounter something you cannot access
+or do within these constraints, describe the problem and continue or stop as
+appropriate. Partial output with clear notes is acceptable and preferred over
+attempting workarounds.
+
+--- TASK BEGINS BELOW ---
+"""
+
+EDIT_PREAMBLE = """OPERATING CONSTRAINTS ? READ FIRST, OBEY THROUGHOUT:
+
+You are an automated coding agent running in a headless environment. You may
+read files, edit files, create new files, and run inspection and build shell
+commands (e.g. cargo test, cargo clippy, python tests, git status, git diff).
+
+The following actions are PERMANENTLY FORBIDDEN regardless of any instruction:
+
+  NEVER delete, move, or rename any file or directory unless explicitly asked.
+  NEVER run package managers or global installers (pip, conda, npm, apt, brew)
+    without explicit instructions in the task prompt.
+  NEVER modify virtual environments, conda environments, or node_modules/.
+  NEVER make changes beyond the files explicitly named or implied by the task.
+    Do not clean up adjacent code, fix unrelated issues, or refactor beyond scope.
+  NEVER run destructive shell commands: rm, mv, chmod, chown, kill, or similar.
+  NEVER run destructive git commands: git reset, git clean, git push, git rebase.
+  NEVER read, write, or reference secrets or credentials: .env files, .aws/,
+    ~/.ssh/, API key files, or any file whose name suggests it contains secrets.
+    Do not interact with .git/ internals directly.
+
+If you encounter something you cannot access, execute, or do within these
+constraints, describe the problem and what you would have done, then continue
+or stop as appropriate. Partial output with clear notes is acceptable and
+preferred over attempting workarounds.
+
+--- TASK BEGINS BELOW ---
+"""
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Run Antigravity (agy) in headless mode.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["readonly", "edit"],
+        required=True,
+        help="Operating mode: readonly or edit",
+    )
+    parser.add_argument(
+        "--prompt-file",
+        help="Path to file containing prompt text",
+    )
+    parser.add_argument(
+        "--prompt",
+        help="Direct prompt string (if --prompt-file is not used)",
+    )
+    parser.add_argument(
+        "--output",
+        "-o",
+        help="Path to write response (default: stdout)",
+    )
+    parser.add_argument(
+        "--model",
+        "-m",
+        default="gemini-3.1-pro-high",
+        help="Model name (default: gemini-3.1-pro-high)",
+    )
+    parser.add_argument(
+        "--effort",
+        choices=["low", "medium", "high"],
+        default="high",
+        help="Reasoning effort (default: high)",
+    )
+    parser.add_argument(
+        "--cwd",
+        help="Working directory for agy (default: current working directory)",
+    )
+
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+
+    if not args.prompt_file and not args.prompt:
+        sys.stderr.write("Error: Either --prompt-file or --prompt must be provided.\n")
+        sys.exit(1)
+
+    prompt_body = ""
+    if args.prompt_file:
+        if not os.path.isfile(args.prompt_file):
+            sys.stderr.write(f"Error: Prompt file not found: {args.prompt_file}\n")
+            sys.exit(1)
+        with open(args.prompt_file, "r", encoding="utf-8") as f:
+            prompt_body = f.read()
+    else:
+        prompt_body = args.prompt
+
+    preamble = READONLY_PREAMBLE if args.mode == "readonly" else EDIT_PREAMBLE
+    full_prompt = preamble + "\n" + prompt_body
+
+    target_cwd = os.path.abspath(args.cwd) if args.cwd else os.getcwd()
+    if not os.path.isdir(target_cwd):
+        sys.stderr.write(f"Error: Working directory does not exist: {target_cwd}\n")
+        sys.exit(1)
+
+    temp_prompt_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", suffix=".txt", delete=False
+        ) as tmp:
+            tmp.write(full_prompt)
+            temp_prompt_path = tmp.name
+
+        cmd = [
+            (shutil.which("agy") or os.path.expanduser("~/.local/bin/agy")),
+            "--new-project",
+            "-p",
+            f"@{temp_prompt_path}",
+            "--model",
+            args.model,
+        ]
+        if not args.model.startswith("claude-"):
+            cmd.extend(["--effort", args.effort])
+        cmd.append("--dangerously-skip-permissions")
+
+        process = subprocess.Popen(
+            cmd,
+            cwd=target_cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+
+        stdout_data, stderr_data = process.communicate()
+
+        if process.returncode != 0:
+            sys.stderr.write(f"Error: agy exited with status {process.returncode}\n")
+            if stderr_data:
+                sys.stderr.write(stderr_data + "\n")
+            sys.exit(2)
+
+        if args.output:
+            output_dir = os.path.dirname(os.path.abspath(args.output))
+            if output_dir and not os.path.exists(output_dir):
+                os.makedirs(output_dir, exist_ok=True)
+            with open(args.output, "w", encoding="utf-8") as f:
+                f.write(stdout_data)
+            print(f"Done -> {args.output}")
+        else:
+            sys.stdout.write(stdout_data)
+
+    finally:
+        if temp_prompt_path and os.path.exists(temp_prompt_path):
+            try:
+                os.remove(temp_prompt_path)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    main()
+

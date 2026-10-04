@@ -1,0 +1,658 @@
+#!/usr/bin/env python3
+"""
+conductor_init.py - Universal Conductor Framework Initializer
+
+Run `conductor_init --help` to print the full Conductor Framework README & Agent Playbook.
+"""
+
+import argparse
+import os
+import sys
+
+README_TEXT = """# Conductor: Executable Project Management for Agentic Software Engineering
+
+> **A File-Based Operating System for Autonomous Pair Programming**  
+> *Distilled from 14+ feature tracks, 500+ tests, and hundreds of human-agent collaboration hours.*
+
+---
+
+## 1. Overview & Philosophy
+
+When pairing with frontier LLMs (Gemini Pro, Claude Opus/Sonnet), standard agile boards fail
+because they live outside the model's context window, and raw chat fails because conversational
+drift silently dilutes safety rules.
+
+**Conductor treats project management as executable prompt engineering.**
+
+It establishes a file-based operating system inside the repository to neutralize the
+**Three Failure Modes of Agentic Coding**:
+
+1. **Context Poisoning**: Mitigated by **Progressive Disclosure** (Tier 1 core context stays under ~1,200 tokens; deep historical references are never loaded by default).
+2. **Hallucinated Scope**: Mitigated by the **Single-Active-Track Invariant** and **Load-Bearing Motivations** (written first; every goal and non-goal must trace back to Motivation).
+3. **Review Drift**: Mitigated by the **Architect -> Builder -> Inspector** division, branch-per-track isolation, and mandatory Phase 0/Phase F review gates.
+
+---
+
+## 2. The 3-Tier Architecture & Token Budgets
+
+Every file in Conductor has a strict token budget and purpose:
+
+### Tier 1: Core Context (~1,200 tokens total - ALWAYS READ BEFORE ANY TASK)
+- `conductor/project.md`: Core mission, primary safety invariant (the "Never Ever" rule), and explicit non-goals.
+- `conductor/current-status.md`: Strictly present-tense operational state (what works right now, active test counts).
+- `conductor/tracks.md`: Active router showing which track is open `[x]`, proposed `[ ]`, or paused.
+- `conductor/tracks/<name>.md`: The granular implementation plan for the active track.
+
+### Tier 2: Consult On Demand (Read ONLY when the specific task requires it)
+- `conductor/decisions.md`: Standing architectural invariants and non-negotiable system rules (never re-litigate without an explicit track).
+- `conductor/workflow.md`: Rules of engagement, review protocols, testing rules, and model division.
+- `conductor/tech-stack.md`: Languages, runtime flags, dependencies, and environment constraints.
+- `conductor/tools.md`: Commands for test runners, CLI automation, and headless execution (`agy_headless`).
+- `conductor/roadmap.md`: Strategic milestone sequencing (M1..MN).
+- `conductor/reviews/`: Standardized checklists for Phase 0 (pre-review), Phase F (diff review), and scoping conversations.
+
+### Tier 3: Structured Supporting Directories (Deep storage - NEVER loaded by default)
+- `conductor/archived-tracks/`: Shipped track specifications.
+- `conductor/history.md`: Chronological narrative log of shipped milestones.
+- `conductor/deferred/`: Shelved features or experiments with named resumption triggers.
+- `conductor/reference/`: External specifications, research papers, and technical surveys.
+- `conductor/superseded/`: Historical drafts and replaced designs (provenance only).
+
+---
+
+## 3. The Universal Protocols
+
+### 3.1 The Track Lifecycle & Shape
+A **track** (`conductor/tracks/<name>.md`) is the atomic unit of feature development:
+`proposed -> active -> in-review -> done -> archived`
+
+Every track file follows a strict schema:
+1. **Motivation**: Exactly 1 concise paragraph explaining why the track exists and what problem it solves. Written first and load-bearing.
+2. **Implementation Overview**: Exactly 1 concise paragraph detailing architecture and touched subsystems.
+3. **Success Criteria & Invariants**: Measurable goals, explicit non-goals, and safety invariants.
+4. **Complexity Justification**: Rated `Low | Med | High | Very-High` against risk (floored at High if touching bulk ops, privilege boundaries, or unproven algorithms).
+5. **Dependency Check**: Citations to `decisions.md`, past tracks, or code proving every assumption is settled. Unresolved dependencies halt drafting and trigger a scoping conversation.
+6. **Execution Phases**:
+   - **Phase 0**: Pre-Review & Branch Creation (`git checkout -b track-<name>`).
+   - **Phase 1..N**: File-level granular implementation steps.
+   - **Phase T**: Mandatory failure-path and fallback tests (must pass before Phase F).
+   - **Phase F**: Post-Review against `main..HEAD` diff, fast-forward merge (`git merge --ff-only`), and writeup.
+
+### 3.2 The Model Division (Architect -> Builder -> Inspector)
+- **Scoping & Plan Authoring**: **Gemini 3.1 Pro (High)** digests documentation trees and codebase context using `templates/plan-prompt.md`.
+- **Phase 0 Pre-Review**: **Claude Opus 4.6 (Thinking)** conducts an adversarial review re-deriving the plan from Motivation using `reviews/phase0-review-template.md`. Two consecutive shape halts trigger a scoping conversation.
+- **Implementation & Phase T**: **Gemini 3.8 Flash (High)** / **Claude Sonnet 4.6** executes the approved plan headlessly or interactively on the branch and verifies tests pass.
+- **Phase F Post-Review**: **Gemini 3.1 Pro** / **Claude Opus** inspects `git diff main..HEAD` against the Phase 0 spec via `agy_headless --mode=readonly`.
+
+### 3.3 The Nested Workspace Pattern (For Open-Source Repositories)
+When publishing an open-source tool while keeping conductor planning private:
+- Outer Workspace (`<project>-workspace/`): Private Git repo tracking `conductor/`, `SPEC.md`, review logs, and tools.
+- Inner Package (`<project>-workspace/<repo>/`): Clean public Git repo containing package code, `pyproject.toml`, clean `README.md`, and tests.
+
+---
+
+## 4. CLI Usage: `conductor_init`
+
+### Initializing a New Project
+```bash
+# Run inside your project root or workspace:
+conductor_init --name "My Project Name"
+
+# Or specify a target directory:
+conductor_init --name "My Project Name" --target-dir /path/to/project
+```
+
+### Options
+- `-h, --help`: Print this full Conductor Framework README & Agent Playbook.
+- `--help-short`: Show concise command-line flags and argument syntax.
+- `--name NAME`: Human-readable project name (default: "My Project").
+- `--target-dir PATH`: Directory to initialize (default: current working directory).
+
+---
+
+## 5. Agent Post-Initialization Checklist
+
+If an AI agent initializes a repository using `conductor_init`, it MUST immediately execute the following steps:
+
+1. **Define Core Mission & Safety Floor**:
+   - Open `conductor/project.md` and define the project mission.
+   - Open `conductor/decisions.md` and define Decision 1: the **Primary Safety Invariant** (the catastrophic failure state the tool must NEVER allow: e.g. data loss, silent crashes, or credential leakage).
+2. **Configure Tech Stack & Testing**:
+   - Open `conductor/tech-stack.md` and document language versions, package manager, and dependencies.
+   - Open `conductor/tools.md` and record the exact automated test command (e.g. `pytest`, `cargo test`, `npm test`).
+3. **Sequence Milestones**:
+   - Open `conductor/roadmap.md` and sequence Milestones M1 through MN.
+4. **Draft Track 01**:
+   - Use `conductor/templates/plan-prompt.md` to draft `conductor/tracks/01-scaffolding.md`.
+5. **Conduct Phase 0 Review**:
+   - Use `conductor/reviews/phase0-review-template.md` to sign off on Track 01, cut the first git branch, and begin implementation!
+"""
+
+ROUTER_CONTENT = """# {name}
+
+Before doing any work in this project, read `conductor/index.md` first. It
+routes you to everything else you need — project philosophy, standing
+decisions, tech stack, workflow rules, and the current track.
+
+Do not start or resume implementation work without reading the currently
+open track's file in full (see `conductor/tracks.md` for which one is open).
+"""
+
+INDEX_CONTENT = """# Conductor Index
+
+Router for agents working on {name}.
+
+---
+
+## Tier 1: Core Context (Always Read)
+
+Read these in full before starting any task (~1,200 tokens total):
+
+1. [`project.md`](./project.md) — What this project is, core safety invariants, and scope boundaries.
+2. [`current-status.md`](./current-status.md) — Present-tense status: what is working right now.
+3. [`tracks.md`](./tracks.md) — Active track router: check the `## Open` section for the active track.
+4. **Active Track File** (if a track is marked `[x]` in `tracks.md`) — Granular implementation plan.
+
+---
+
+## Tier 2: Consult On Demand
+
+Read only when the specific task requires it:
+
+- [`decisions.md`](./decisions.md) — Standing architectural invariants and non-negotiable rules.
+- [`workflow.md`](./workflow.md) — Track execution framework, review protocols, and model strategy.
+- [`tech-stack.md`](./tech-stack.md) & [`tools.md`](./tools.md) — Tooling, test runners, and automation.
+- [`roadmap.md`](./roadmap.md) — Milestone sequencing (M1..MN).
+- [`reviews/`](./reviews/) — Checklists for Phase 0, Phase F, and scoping reviews.
+
+---
+
+## Tier 3: Structured Supporting Directories
+
+- [`archived-tracks/`](./archived-tracks/) (`index.md`) & [`history.md`](./history.md) — Shipped track plans.
+- [`deferred/`](./deferred/) (`index.md`) — Shelved features with named resumption triggers.
+- [`reference/`](./reference/) (`index.md`) — External specifications and technical analysis.
+- [`superseded/`](./superseded/) (`index.md`) — Historical drafts (provenance only).
+"""
+
+PROJECT_CONTENT = """# Project: {name}
+
+## Mission
+
+(1 concise paragraph describing what this project is, why it exists, and the primary problem it solves.)
+
+## Core Safety Invariants
+
+Every project has a non-negotiable failure state to prevent. Define the rules here:
+- **Rule 1**: (e.g. Never delete data; verify-before-move)
+- **Rule 2**: (e.g. Fail-open safety; fallback to remote API on error)
+- **Rule 3**: (e.g. Zero scope creep; do one thing well)
+
+## Non-Goals
+
+Explicitly state what this project will NOT do:
+- Non-goal 1
+- Non-goal 2
+"""
+
+STATUS_CONTENT = """# Current Status
+
+What works right now and what is open. **Present tense only**.
+
+## What works today
+
+Project scaffolding initialized with Conductor framework.
+
+## Currently open track
+
+None currently open.
+
+## Known open issues
+
+None.
+"""
+
+TRACKS_CONTENT = """# Tracks
+
+`[x]` = currently active (at most one top-level track at a time — see `workflow.md`); `[ ]` = proposed.
+
+## Open
+
+None currently active.
+
+## Proposed, not yet open
+
+- [ ] **01. Foundation and Scaffolding** ([`tracks/01-foundation-and-scaffolding.md`](./tracks/01-foundation-and-scaffolding.md)).
+  Med. Establish project configuration, baseline test harness, and runtime abstractions.
+
+## Paused
+
+None.
+"""
+
+DECISIONS_CONTENT = """# Decisions
+
+Standing decisions for {name}. Don't re-derive or re-litigate these from scratch —
+if one seems wrong, propose changing it explicitly via a new track.
+
+## 1. Primary Safety Invariant
+(Explain the core invariant and why it is non-negotiable.)
+
+## 2. Testing Seam
+(Explain the mock/isolation mechanism enabling fast local unit tests without external dependencies.)
+"""
+
+TECH_STACK_CONTENT = """# Tech Stack
+
+## Runtime & Dependencies
+- **Language**: (Specify version)
+- **Package Manager**: (Specify tool)
+- **Core Libraries**: (List primary frameworks)
+
+## Testing & Automation
+- **Test Runner**: (Command used to run tests)
+- **Headless Tool**: `agy_headless`
+- **Archiving Automation**: `tools/archive_track.py`
+"""
+
+TOOLS_CONTENT = """# Conductor Tools
+
+## Test Execution
+Run automated tests before Phase F reviews:
+```bash
+# Insert test command here (e.g. pytest, cargo test, npm test)
+```
+
+## Track Archiving
+```bash
+python tools/archive_track.py conductor/tracks/<track-file>.md --summary "Narrative summary"
+```
+"""
+
+ROADMAP_CONTENT = """# Roadmap
+
+Sequencing document for {name}. Milestones are numbered by dependency, not schedule.
+
+## Milestone 1: Foundation & Scaffolding
+- Track 01: Scaffolding, configuration, and baseline test suite.
+
+## Milestone 2: Core Engine
+- Track 02: Core logic and primary differentiator.
+
+## Milestone 3: Polishing & Release
+- Track 03: CLI, documentation, and packaging.
+"""
+
+HISTORY_CONTENT = """# History
+
+Narrative log of completed tracks, newest first.
+
+## Track Index
+
+| Track | Name | Archived File |
+|---|---|---|
+| — | None yet | — |
+"""
+
+WORKFLOW_CONTENT = """# Workflow
+
+## Track Lifecycle
+
+`proposed → active → in-review → done → archived`
+
+- **One top-level track active at a time**: Prevents context contamination and unreviewed drift.
+- **Branch-per-track**: Cut `track-<name>` immediately upon Phase 0 sign-off.
+- **Fast-forward merge**: Merge into `main` (`git merge --ff-only track-<name>`) upon Phase F sign-off.
+
+## Review Rules & Model Strategy
+
+| Step | Model Tier | Gate & Method |
+| :--- | :--- | :--- |
+| **Plan Authoring** | Gemini 3.1 Pro (High) | Uses `templates/plan-prompt.md`. High context window reads decisions and codebase. |
+| **Phase 0 Pre-Review** | Claude Opus 4.6 (Thinking) | Re-derives from Motivation. 2 shape halts = scoping halt. |
+| **Implementation** | Gemini 3.8 Flash / Claude Sonnet | Granular execution on branch. Passes tests. |
+| **Phase T (Tests)** | Same as Builder | Mandatory for Med+. Covers failure paths and fallbacks. |
+| **Phase F Post-Review** | Gemini 3.1 Pro / Claude Opus | Checks `git diff main..HEAD` against Phase 0 spec via `agy_headless --mode=readonly`. |
+
+## Key Guardrails
+
+1. **Motivation Traceback**: Motivation is written first and load-bearing. Every goal and non-goal traces back to it.
+2. **Two-Shape-Halt Rule**: 2 consecutive shape-level Phase 0 halts trigger a mandatory scoping conversation.
+3. **Phase F One-Pass Rule**: If Phase F cannot be resolved in one pass, Phase 0 is reopened.
+"""
+
+PLAN_PROMPT_CONTENT = """# Plan Creation Prompt Template
+
+Use this prompt template when invoking Gemini 3.1 Pro to draft an initial track plan.
+
+```markdown
+You are drafting a new track plan for {name}.
+
+Before drafting, review:
+- `conductor/project.md`
+- `conductor/decisions.md`
+- `conductor/workflow.md`
+- `conductor/current-status.md`
+- Relevant source code.
+
+CRITICAL RULES:
+1. Ground reuse claims directly in source code.
+2. Motivation is written first and load-bearing.
+3. Unresolved load-bearing dependencies halt drafting and trigger a scoping conversation.
+4. Complexity floor: risk-bearing surfaces are floored at High.
+
+TRACK SHAPE TO PRODUCE:
+# Track: <name>
+Status: proposed
+Complexity: <Low | Med | High | Very-High>
+Parent track: none
+
+## Motivation
+(1 concise paragraph: why this track exists, what problem it solves, why now.)
+
+## Implementation Overview
+(1 concise paragraph: high-level architecture, subsystems touched, key mechanisms.)
+
+## Success Criteria & Invariants
+- Concrete measurable goals
+- Explicit Non-Goals
+- Safety Invariants
+
+## Complexity Justification
+(Required for Med+.)
+
+## Dependency Check
+(Citations to decisions.md, prior tracks, or code.)
+
+## Plan
+### Phase 0: Pre-Review & Branch Creation
+### Phase 1..N: Implementation Steps
+### Phase T: Tests
+### Phase F: Post-Review, Merge & Writeup
+```
+"""
+
+PHASE0_REVIEW_CONTENT = """# Phase 0 review: <track name>
+
+Reviewer:
+Round: <1, or "restart">
+
+## 1. Dependency check verification
+Confirm citations actually hold. Unresolved load-bearing citations halt drafting.
+
+## 2. Reuse-grounding check
+Verify actual source was checked and original assumptions transfer.
+
+## 3. Motivation traceback
+Does the plan strictly trace back to Motivation? Does every goal derive from Motivation?
+
+## 4. Complexity floor check
+Confirm risk-bearing surfaces are floored at High.
+
+## 5. Findings
+- Shape-level (traceback failure) -> next draft restarts from Motivation.
+- Narrow (patchable) -> patch and re-review.
+
+## 6. Verdict
+- [ ] Approved
+- [ ] Blocked - narrow
+- [ ] Blocked - shape-level (2 consecutive shape blocks = mandatory scoping halt)
+"""
+
+PHASEF_REVIEW_CONTENT = """# Phase F review: <track name>
+
+Reviewer:
+
+## 1. Branch check
+- [ ] `git log main..HEAD` lists this track's commits only.
+
+## 2. Implementation-fidelity check
+- Shipped code matches Phase 0 plan. Divergences listed and checked.
+
+## 3. Test check
+- Phase T tests executed and passing 100%. Failure paths covered.
+
+## 4. One-pass resolution
+- [ ] Resolved in one pass -> sign off and merge.
+- [ ] Cannot resolve in one pass -> Phase 0 reopened; stop.
+"""
+
+SCOPING_TEMPLATE_CONTENT = """# Scoping Conversation: <Topic>
+
+Date:
+Status: open | resolved
+
+## 1. Context & Motivation
+Why this scoping discussion is needed.
+
+## 2. Load-Bearing Questions to Resolve
+Key architectural questions.
+
+## 3. Options Considered & Tradeoffs
+Options, pros, and cons.
+
+## 4. Resolution & Decisions
+Record settled invariant in `decisions.md`.
+"""
+
+TRACK_TEMPLATE_CONTENT = """# Track: <name>
+
+Status: proposed
+Complexity: <Low | Med | High | Very-High>
+Parent track: none
+
+## Motivation
+(1 concise paragraph.)
+
+## Implementation overview
+(1 concise paragraph.)
+
+## Success criteria & invariants
+- Concrete goals
+- Non-goals
+- Safety invariants
+
+## Complexity justification
+(Required for Med+.)
+
+## Dependency check
+(Citations to decisions.md, prior tracks, or code.)
+
+## Plan
+
+### Phase 0: Pre-Review & Branch Creation
+Reviewer:
+Sign-off:
+Branch: `track-<slug>`
+
+### Phase 1: <name>
+
+### Phase T: Tests
+
+### Phase F: Post-Review, Merge & Writeup
+Reviewer:
+Sign-off:
+Merge: fast-forward merge (`git merge --ff-only track-<slug>`)
+Writeup: completion summary.
+"""
+
+ARCHIVE_SCRIPT_CONTENT = '''#!/usr/bin/env python3
+"""archive_track.py - Conductor track archiving automation."""
+import argparse, os, re, sys
+
+def strip_track_entry(lines, filename, title):
+    """Drop the track's bullet from tracks.md, plus its indented continuation lines.
+
+    Bullets span two lines - the link on the first, complexity and description
+    indented on the second - so matching the first line alone orphans the
+    description.
+    """
+    out, skipping = [], False
+    for line in lines:
+        if skipping:
+            if line.strip() and line[:1] in (" ", "\\t"):
+                continue
+            skipping = False
+        if filename in line or (title and f"**{title}**" in line):
+            skipping = True
+            continue
+        out.append(line)
+    return out
+
+def main():
+    parser = argparse.ArgumentParser(description="Archive a completed conductor track.")
+    parser.add_argument("track_file", help="Path to track file in conductor/tracks/")
+    parser.add_argument("--summary", "-s", help="Summary for history.md", default="")
+    parser.add_argument("--dry-run", "-n", action="store_true",
+                        help="Report what would change and write nothing")
+    parser.add_argument("--force", action="store_true",
+                        help="Overwrite an existing file in archived-tracks/")
+    args = parser.parse_args()
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    track_path = os.path.abspath(args.track_file)
+    if not os.path.isfile(track_path):
+        sys.exit(f"Error: Track file not found: {track_path}")
+
+    filename = os.path.basename(track_path)
+    archived_dir = os.path.join(repo_root, "conductor", "archived-tracks")
+    tracks_md = os.path.join(repo_root, "conductor", "tracks.md")
+    history_md = os.path.join(repo_root, "conductor", "history.md")
+    dest_path = os.path.join(archived_dir, filename)
+
+    if os.path.exists(dest_path) and not args.force:
+        sys.exit(f"Error: {dest_path} already exists. Re-run with --force to overwrite.")
+
+    with open(track_path, "r", encoding="utf-8") as f:
+        content = f.read()
+
+    m = re.search(r"^#\\s*Track:\\s*(.+)$", content, re.MULTILINE)
+    title = m.group(1).strip() if m else filename.replace(".md", "")
+    content = re.sub(r"^Status:\\s*.*$", "Status: done", content, count=1, flags=re.MULTILINE)
+
+    lines, new_tracks = [], None
+    if os.path.isfile(tracks_md):
+        with open(tracks_md, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+        kept = strip_track_entry(lines, filename, title)
+        if len(kept) != len(lines):
+            new_tracks = kept
+        else:
+            print(f"Warning: no entry for {filename} found in tracks.md")
+
+    new_hist = None
+    if os.path.isfile(history_md):
+        with open(history_md, "r", encoding="utf-8") as f:
+            hist = f.read()
+        summary = args.summary or "Completed track writeup."
+        entry = f"\\n## Track: {title}\\n\\nArchived: [`archived-tracks/{filename}`](./archived-tracks/{filename})\\n\\n{summary}\\n"
+        parts = hist.split("## ", 1)
+        new_hist = (parts[0].rstrip() + "\\n" + entry + "\\n## " + parts[1]) if len(parts) == 2 else hist + entry
+
+    if args.dry_run:
+        print(f"[dry-run] archive: {filename} -> conductor/archived-tracks/{filename}")
+        print(f"[dry-run] delete:  {track_path}")
+        if new_tracks is not None:
+            print(f"[dry-run] tracks.md: drop {len(lines) - len(new_tracks)} line(s)")
+        if new_hist is not None:
+            print(f"[dry-run] history.md: add entry titled {title}")
+        return
+
+    os.makedirs(archived_dir, exist_ok=True)
+    with open(dest_path, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.remove(track_path)
+    print(f"Archived: {filename}")
+
+    if new_tracks is not None:
+        with open(tracks_md, "w", encoding="utf-8") as f:
+            f.writelines(new_tracks)
+        print("Updated: tracks.md")
+
+    if new_hist is not None:
+        with open(history_md, "w", encoding="utf-8") as f:
+            f.write(new_hist)
+        print("Updated: history.md")
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def init_conductor(target_dir, project_name):
+    target = os.path.abspath(target_dir)
+    print(f"Initializing Conductor in: {target} (Project: {project_name})")
+
+    dirs = [
+        "conductor/tracks",
+        "conductor/archived-tracks",
+        "conductor/templates",
+        "conductor/reviews",
+        "conductor/deferred",
+        "conductor/reference",
+        "conductor/superseded",
+        "tools",
+    ]
+    for d in dirs:
+        os.makedirs(os.path.join(target, d), exist_ok=True)
+
+    files = {
+        "CLAUDE.md": ROUTER_CONTENT.format(name=project_name),
+        "AGENTS.md": ROUTER_CONTENT.format(name=project_name),
+        "conductor/index.md": INDEX_CONTENT.format(name=project_name),
+        "conductor/project.md": PROJECT_CONTENT.format(name=project_name),
+        "conductor/current-status.md": STATUS_CONTENT,
+        "conductor/tracks.md": TRACKS_CONTENT,
+        "conductor/decisions.md": DECISIONS_CONTENT.format(name=project_name),
+        "conductor/tech-stack.md": TECH_STACK_CONTENT,
+        "conductor/tools.md": TOOLS_CONTENT,
+        "conductor/roadmap.md": ROADMAP_CONTENT,
+        "conductor/history.md": HISTORY_CONTENT,
+        "conductor/workflow.md": WORKFLOW_CONTENT,
+        "conductor/templates/plan-prompt.md": PLAN_PROMPT_CONTENT.format(name=project_name),
+        "conductor/reviews/phase0-review-template.md": PHASE0_REVIEW_CONTENT,
+        "conductor/reviews/phaseF-review-template.md": PHASEF_REVIEW_CONTENT,
+        "conductor/reviews/scoping-conversation-template.md": SCOPING_TEMPLATE_CONTENT,
+        "conductor/tracks/_template.md": TRACK_TEMPLATE_CONTENT,
+        "conductor/archived-tracks/index.md": "# Archived Tracks\n",
+        "conductor/deferred/index.md": "# Deferred Topics\n",
+        "conductor/reference/index.md": "# Reference Documents\n",
+        "conductor/superseded/index.md": "# Superseded Documents\n",
+        "tools/archive_track.py": ARCHIVE_SCRIPT_CONTENT,
+    }
+
+    for rel_path, content in files.items():
+        p = os.path.join(target, rel_path)
+        if not os.path.exists(p):
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(content)
+
+    archive_script = os.path.join(target, "tools/archive_track.py")
+    try:
+        os.chmod(archive_script, 0o755)
+    except OSError:
+        pass
+
+    print("Conductor scaffolding complete!")
+    print(f"Next: Edit {os.path.join(target, 'conductor', 'project.md')} to set your mission and safety invariants.")
+
+
+if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
+    if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
+        print(README_TEXT)
+        sys.exit(0)
+
+    parser = argparse.ArgumentParser(
+        description="Universal Conductor Framework Initializer",
+        add_help=False
+    )
+    parser.add_argument("--help-short", action="help", help="Show short help message with flags")
+    parser.add_argument("--target-dir", default=".", help="Target project directory")
+    parser.add_argument("--name", default="My Project", help="Project name")
+    args = parser.parse_args()
+    init_conductor(args.target_dir, args.name)
