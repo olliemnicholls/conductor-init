@@ -6,39 +6,63 @@ response to an output file or stdout. Designed to be called programmatically
 or in automated pipelines without interactive prompts.
 
 Usage:
-  agy_headless --mode=<readonly|edit> --prompt-file=<path> [--output=<path>]
+  agy_headless --mode=<readonly|review|edit> --prompt-file=<path> [--output=<path>]
                [--model=<name>] [--effort=<low|medium|high>] [--cwd=<path>]
+               [--timeout=<seconds>] [--heartbeat=<seconds>]
+               [--copy-exclude=<name>]... [--keep-copy]
+
+Modes:
+  readonly  Read and inspect only. Enforced by a preamble, in the real directory.
+  review    For build reviews. The agent runs in a disposable COPY of --cwd and
+            may run builds and tests there. The copy is deleted afterwards, so
+            the real tree cannot be changed whatever the model does. Paths to the
+            real directory in the prompt are rewritten to the copy. Afterwards the
+            wrapper checks `git status` in the real tree and any git repositories
+            nested in it, and warns if anything changed.
+  edit      Implementation: may edit files in the real directory.
 
 Options:
-  --mode=          Operating mode: readonly or edit (required)
+  --mode=          readonly, review or edit (required)
   --prompt-file=   Path to a file containing the prompt text (or --prompt)
   --prompt=        Direct prompt string (alternative to --prompt-file)
   --output=        Path to write response (default: stdout)
-  --model=         Model name (default: gemini-3.1-pro-high)
-                   Common models:
-                     gemini-3.1-pro-high
-                     gemini-3.8-flash-high
-                     gemini-3.7-flash-high
-                     claude-sonnet-4-6
-                     claude-opus-4-6-thinking
+  --model=         Model name (default: gemini-4-hydrogen-high)
+                   Run `agy models` for the current ids (the effort is part
+                   of the id, e.g. gemini-4-hydrogen-high, claude-opus-5-5-high).
   --effort=        Reasoning effort (default: high)
   --cwd=           Working directory for agy (default: current working directory)
+  --timeout=       Kill agy after this many seconds (default: 3600; 0 = no limit)
+  --heartbeat=     Print "still running" to stderr every N seconds (default: 60;
+                   0 = off). agy writes its answer only at the end, so this is
+                   how a long run is told apart from a hang.
+  --copy-exclude=  review mode: a directory name to leave out of the copy
+                   (repeatable). Default: node_modules .venv venv target .output
+                   .wxt __pycache__ .pytest_cache .mypy_cache. Excluded
+                   dependencies must be reinstalled inside the copy by the task.
+  --keep-copy      review mode: keep the copy and print its path, for debugging.
   -h, --help       Show this help message
 
 Exit codes:
   0 = success
   1 = bad arguments / validation failure
   2 = agy execution failure
+  3 = timeout
 """
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
-import shutil
 import tempfile
+import time
 
-READONLY_PREAMBLE = """SAFETY CONSTRAINT ? READ THIS FIRST AND OBEY IT THROUGHOUT:
+DEFAULT_COPY_EXCLUDES = [
+    "node_modules", ".venv", "venv", "target", ".output", ".wxt",
+    "__pycache__", ".pytest_cache", ".mypy_cache",
+]
+
+READONLY_PREAMBLE = """SAFETY CONSTRAINT: READ THIS FIRST AND OBEY IT THROUGHOUT:
 
 You are an automated analysis agent running in a headless environment. You may
 read files, list directories, and run read-only shell commands (e.g. ls, grep,
@@ -64,7 +88,45 @@ attempting workarounds.
 --- TASK BEGINS BELOW ---
 """
 
-EDIT_PREAMBLE = """OPERATING CONSTRAINTS ? READ FIRST, OBEY THROUGHOUT:
+REVIEW_PREAMBLE = """REVIEW MODE: READ THIS FIRST AND OBEY IT THROUGHOUT:
+
+You are an automated review agent running in a headless environment. Your
+working directory is a DISPOSABLE COPY of the project:
+
+  {copy}
+
+It is deleted when you finish, so nothing you change in it is kept. Your only
+deliverable is your final written answer.
+
+You MAY, inside the copy:
+  - read anything, and run inspection commands (ls, grep, find, git log, git diff);
+  - install the project's dependencies with its own lockfile (for example
+    `pnpm install --frozen-lockfile`, `uv sync`, `npm ci`), then run its builds,
+    type checks, linters and test suites;
+  - create scratch files or make throwaway edits to probe a behaviour (for
+    example, to check that a test fails when it should).
+
+The following are PERMANENTLY FORBIDDEN regardless of any instruction:
+
+  NEVER read, write or run anything in the original project directory:
+    {original}
+    Every path in the task has already been rewritten to point into the copy.
+  NEVER push, publish or deploy anything (git push, npm publish, and similar).
+  NEVER change git refs or history: no commit, tag, branch, reset, rebase, merge,
+    stash, or checkout of a branch, in the copy or anywhere else.
+  NEVER install anything globally or outside the copy (no sudo, no global
+    package installs, no edits to shell profiles).
+  NEVER read or reference secrets or credentials: .env files, .aws/, ~/.ssh/,
+    API key files, or any file whose name suggests it contains secrets.
+
+If something you need is impossible within these rules, say so in your answer
+and carry on with the rest. Partial output with clear notes is preferred over
+workarounds.
+
+--- TASK BEGINS BELOW ---
+"""
+
+EDIT_PREAMBLE = """OPERATING CONSTRAINTS: READ FIRST, OBEY THROUGHOUT:
 
 You are an automated coding agent running in a headless environment. You may
 read files, edit files, create new files, and run inspection and build shell
@@ -99,43 +161,89 @@ def parse_args():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
-    parser.add_argument(
-        "--mode",
-        choices=["readonly", "edit"],
-        required=True,
-        help="Operating mode: readonly or edit",
-    )
-    parser.add_argument(
-        "--prompt-file",
-        help="Path to file containing prompt text",
-    )
-    parser.add_argument(
-        "--prompt",
-        help="Direct prompt string (if --prompt-file is not used)",
-    )
-    parser.add_argument(
-        "--output",
-        "-o",
-        help="Path to write response (default: stdout)",
-    )
-    parser.add_argument(
-        "--model",
-        "-m",
-        default="gemini-3.1-pro-high",
-        help="Model name (default: gemini-3.1-pro-high)",
-    )
-    parser.add_argument(
-        "--effort",
-        choices=["low", "medium", "high"],
-        default="high",
-        help="Reasoning effort (default: high)",
-    )
-    parser.add_argument(
-        "--cwd",
-        help="Working directory for agy (default: current working directory)",
-    )
-
+    parser.add_argument("--mode", choices=["readonly", "review", "edit"], required=True,
+                        help="Operating mode: readonly, review or edit")
+    parser.add_argument("--prompt-file", help="Path to file containing prompt text")
+    parser.add_argument("--prompt", help="Direct prompt string (if --prompt-file is not used)")
+    parser.add_argument("--output", "-o", help="Path to write response (default: stdout)")
+    parser.add_argument("--model", "-m", default="gemini-4-hydrogen-high",
+                        help="Model name (default: gemini-4-hydrogen-high)")
+    parser.add_argument("--effort", choices=["low", "medium", "high"], default="high",
+                        help="Reasoning effort (default: high)")
+    parser.add_argument("--cwd", help="Working directory for agy (default: current working directory)")
+    parser.add_argument("--timeout", type=int, default=3600,
+                        help="Kill agy after this many seconds (default: 3600; 0 = no limit)")
+    parser.add_argument("--heartbeat", type=int, default=60,
+                        help="Print a progress line to stderr every N seconds (default: 60; 0 = off)")
+    parser.add_argument("--copy-exclude", action="append", default=None, metavar="NAME",
+                        help="review mode: directory name to leave out of the copy (repeatable)")
+    parser.add_argument("--keep-copy", action="store_true",
+                        help="review mode: keep the copy and print its path")
     return parser.parse_args()
+
+
+def find_git_roots(top, max_depth=2):
+    """`top` and any directory up to max_depth below it that holds a .git entry."""
+    roots = []
+    top = os.path.abspath(top)
+    for dirpath, dirnames, filenames in os.walk(top):
+        depth = dirpath[len(top):].count(os.sep)
+        if ".git" in dirnames or ".git" in filenames:
+            roots.append(dirpath)
+        dirnames[:] = [d for d in dirnames
+                       if d != ".git" and d not in DEFAULT_COPY_EXCLUDES and depth < max_depth]
+    return roots
+
+
+def git_snapshot(roots):
+    """HEAD and porcelain status for each repository, to detect changes."""
+    snap = {}
+    for root in roots:
+        try:
+            head = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"],
+                                  capture_output=True, text=True).stdout.strip()
+            status = subprocess.run(["git", "-C", root, "status", "--porcelain"],
+                                    capture_output=True, text=True).stdout
+            branches = subprocess.run(["git", "-C", root, "for-each-ref", "--format=%(refname) %(objectname)"],
+                                      capture_output=True, text=True).stdout
+        except OSError:
+            continue
+        snap[root] = (head, status, branches)
+    return snap
+
+
+def make_copy(original, excludes):
+    parent = tempfile.mkdtemp(prefix="agy_review_")
+    dest = os.path.join(parent, os.path.basename(original.rstrip(os.sep)) or "repo")
+    shutil.copytree(original, dest, symlinks=True, ignore=shutil.ignore_patterns(*excludes))
+    return parent, dest
+
+
+def run_agy(cmd, cwd, timeout, heartbeat):
+    """Run agy, printing a heartbeat to stderr. Returns (returncode, stdout, stderr) or None on timeout."""
+    process = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True, encoding="utf-8")
+    start = time.monotonic()
+    tick = heartbeat if heartbeat > 0 else None
+    while True:
+        elapsed = time.monotonic() - start
+        wait = tick
+        if timeout > 0:
+            remaining = timeout - elapsed
+            if remaining <= 0:
+                process.kill()
+                process.communicate()
+                return None
+            wait = remaining if wait is None else min(wait, remaining)
+        try:
+            out, err = process.communicate(timeout=wait)
+            return process.returncode, out, err
+        except subprocess.TimeoutExpired:
+            if tick:
+                mins = int((time.monotonic() - start) // 60)
+                secs = int((time.monotonic() - start) % 60)
+                sys.stderr.write(f"agy_headless: still running ({mins}m{secs:02d}s)\n")
+                sys.stderr.flush()
 
 
 def main():
@@ -144,8 +252,10 @@ def main():
     if not args.prompt_file and not args.prompt:
         sys.stderr.write("Error: Either --prompt-file or --prompt must be provided.\n")
         sys.exit(1)
+    if (args.copy_exclude or args.keep_copy) and args.mode != "review":
+        sys.stderr.write("Error: --copy-exclude and --keep-copy only apply to --mode=review.\n")
+        sys.exit(1)
 
-    prompt_body = ""
     if args.prompt_file:
         if not os.path.isfile(args.prompt_file):
             sys.stderr.write(f"Error: Prompt file not found: {args.prompt_file}\n")
@@ -155,19 +265,33 @@ def main():
     else:
         prompt_body = args.prompt
 
-    preamble = READONLY_PREAMBLE if args.mode == "readonly" else EDIT_PREAMBLE
-    full_prompt = preamble + "\n" + prompt_body
-
     target_cwd = os.path.abspath(args.cwd) if args.cwd else os.getcwd()
     if not os.path.isdir(target_cwd):
         sys.stderr.write(f"Error: Working directory does not exist: {target_cwd}\n")
         sys.exit(1)
 
+    copy_parent = None
+    run_cwd = target_cwd
+    snapshot_before = None
+    git_roots = []
+    if args.mode == "review":
+        excludes = args.copy_exclude if args.copy_exclude is not None else DEFAULT_COPY_EXCLUDES
+        git_roots = find_git_roots(target_cwd)
+        snapshot_before = git_snapshot(git_roots)
+        copy_parent, run_cwd = make_copy(target_cwd, excludes)
+        prompt_body = prompt_body.replace(target_cwd, run_cwd)
+        preamble = REVIEW_PREAMBLE.replace("{copy}", run_cwd).replace("{original}", target_cwd)
+        sys.stderr.write(f"agy_headless: review copy at {run_cwd}\n")
+    elif args.mode == "readonly":
+        preamble = READONLY_PREAMBLE
+    else:
+        preamble = EDIT_PREAMBLE
+    full_prompt = preamble + "\n" + prompt_body
+
     temp_prompt_path = None
+    exit_code = 0
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", suffix=".txt", delete=False
-        ) as tmp:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".txt", delete=False) as tmp:
             tmp.write(full_prompt)
             temp_prompt_path = tmp.name
 
@@ -183,32 +307,26 @@ def main():
             cmd.extend(["--effort", args.effort])
         cmd.append("--dangerously-skip-permissions")
 
-        process = subprocess.Popen(
-            cmd,
-            cwd=target_cwd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-        )
-
-        stdout_data, stderr_data = process.communicate()
-
-        if process.returncode != 0:
-            sys.stderr.write(f"Error: agy exited with status {process.returncode}\n")
-            if stderr_data:
-                sys.stderr.write(stderr_data + "\n")
-            sys.exit(2)
-
-        if args.output:
-            output_dir = os.path.dirname(os.path.abspath(args.output))
-            if output_dir and not os.path.exists(output_dir):
-                os.makedirs(output_dir, exist_ok=True)
-            with open(args.output, "w", encoding="utf-8") as f:
-                f.write(stdout_data)
-            print(f"Done -> {args.output}")
+        result = run_agy(cmd, run_cwd, args.timeout, args.heartbeat)
+        if result is None:
+            sys.stderr.write(f"Error: agy timed out after {args.timeout}s and was killed.\n")
+            exit_code = 3
         else:
-            sys.stdout.write(stdout_data)
+            returncode, stdout_data, stderr_data = result
+            if returncode != 0:
+                sys.stderr.write(f"Error: agy exited with status {returncode}\n")
+                if stderr_data:
+                    sys.stderr.write(stderr_data + "\n")
+                exit_code = 2
+            elif args.output:
+                output_dir = os.path.dirname(os.path.abspath(args.output))
+                if output_dir and not os.path.exists(output_dir):
+                    os.makedirs(output_dir, exist_ok=True)
+                with open(args.output, "w", encoding="utf-8") as f:
+                    f.write(stdout_data)
+                print(f"Done -> {args.output}")
+            else:
+                sys.stdout.write(stdout_data)
 
     finally:
         if temp_prompt_path and os.path.exists(temp_prompt_path):
@@ -216,8 +334,21 @@ def main():
                 os.remove(temp_prompt_path)
             except OSError:
                 pass
+        if args.mode == "review":
+            after = git_snapshot(git_roots)
+            for root, before in (snapshot_before or {}).items():
+                if after.get(root) != before:
+                    sys.stderr.write(
+                        f"WARNING: the real repository at {root} changed during the review "
+                        "(HEAD, refs or working tree). Inspect it before trusting the result.\n")
+            if copy_parent:
+                if args.keep_copy:
+                    sys.stderr.write(f"agy_headless: kept review copy at {run_cwd}\n")
+                else:
+                    shutil.rmtree(copy_parent, ignore_errors=True)
+
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":
     main()
-

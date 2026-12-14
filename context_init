@@ -1,0 +1,1300 @@
+#!/usr/bin/env python3
+"""
+context_init - scaffold the Context framework into a repository.
+
+Run `context_init --help` to print the full README and agent playbook.
+"""
+
+import argparse
+import os
+import sys
+
+README_TEXT = """# Context: File-Based Project Management for Agentic Software Engineering
+
+Context keeps the plan, the standing decisions and the review rules in the
+repository, so an agent reads the same things on every run instead of
+rediscovering them from chat. The backbone is:
+
+    scope -> review plan -> build -> review build -> close track
+
+Effort goes up front (scoping and plan review) so that building is routine.
+
+---
+
+## 1. Layout
+
+Everything lives in `context/`. `CLAUDE.md` at the repository root points at
+`context/index.md`, which lists the required reading.
+
+Required reading (every agent, every task):
+- `project.md`: mission, safety invariants, non-goals.
+- `current_status.md`: what works right now. Under 150 words; anything no
+  longer current moves to `history.md` as one line plus a link.
+- `file_structure.md`: short map of where things live.
+- `tracks.md`: which tracks are open or proposed.
+- `workflow.md`: model tiers, lifecycle, review rules.
+- The open track's file, in full.
+
+On demand: `decisions.md`, `tech_stack.md`, `tools.md`, `roadmap.md`.
+Deep storage (never loaded by default): `history.md`, `archived_tracks/`,
+`deferred/`, `reference/`, `superseded/`.
+
+Every name is snake_case. There is one document per track
+(`tracks/NN_slug.md`): the plan, the review log and the completion report all
+live in it.
+
+---
+
+## 2. Commands
+
+Each command is plain markdown in `context/commands/<name>.md`, so any agent
+(or a human pasting the file) behaves the same. `.claude/commands/` holds thin
+wrappers so Claude Code offers them as slash commands.
+
+- `/start`: read the required reading, then give a one-sentence summary and up
+  to three recommended next steps. Writes nothing.
+- `/scope <topic>`: clarify the task, run the pre-scope adjacency check,
+  outline an approach, question the user until the motivation and approach are
+  settled, write the plan, then run `/review_plan` until it passes.
+- `/review_plan [track]`: a fresh reviewer checks the plan; repeat until a
+  review has no major corrections.
+- `/build [track]`: implement the approved plan on a track branch, then run
+  `/review_build`, then write the completion report.
+- `/review_build [track]`: a fresh reviewer checks the diff against the plan and
+  runs the full build and test suite itself.
+- `/close_track [track]`: merge, update the context files, archive the track,
+  and consider whether the track suggests improvements to the workflow.
+
+`tools/review_prompt.py plan|build <track file>` writes a reviewer's prompt from
+the command files and numbers the round from the track's Review log.
+
+---
+
+## 3. Model tiers and reviews
+
+`workflow.md` lists the model tiers (mini, standard, large) and which tier does
+which step, by the track's complexity (Low, Medium, High, xHigh). All models run
+at high effort. A review is major if the plan or build fails to trace back to
+its motivation, takes the wrong approach, ignores relevant existing code, or is
+ambiguous enough that two builders would diverge. Reviews repeat until one has
+no major corrections. After two reviews with major corrections, the user chooses:
+another round, approval by override (logged in the track's Review log with the
+reason), or reopening scoping (plan) or the plan (build).
+
+Build reviewers must run the build and tests themselves. Gemini plan reviews use
+`agy_headless --mode=readonly`; Gemini build reviews use `agy_headless
+--mode=review`, which runs the agent in a disposable copy of the project.
+
+Track files can open with an optional "Verify assumptions" phase: a table of the
+facts about outside platforms, libraries or APIs that later phases rely on, checked
+against docs or experiments before any code depends on them.
+
+---
+
+## 4. CLI usage: `context_init`
+
+```bash
+context_init --name "My Project"                  # in the project root
+context_init --name "My Project" --target-dir DIR # or somewhere else
+context_init --name "My Project" --source-repo product  # private context, separate source repo
+```
+
+Existing files are never overwritten, so it is safe to re-run.
+
+Options:
+- `-h, --help`: print this README.
+- `--help-short`: concise flag syntax.
+- `--name NAME`: project name (default "My Project").
+- `--target-dir PATH`: directory to initialise (default: current directory).
+- `--source-repo DIR`: two-repo layout. The target becomes a private context repo,
+  and the product lives in its own git repo at `DIR` (inside the target, ignored by
+  the context repo, possibly public). The Git rules, `/build` and `/close_track`
+  change to match:
+  - source-repo code, comments and commit messages never mention tracks, reviews
+    or context files;
+  - the source repo uses a repo-local git identity set by the user;
+  - `/close_track` offers to squash the track into one product-focused commit.
+
+---
+
+## 5. Agent post-initialisation checklist
+
+An agent that has just run `context_init` must:
+
+1. Write `context/project.md` (mission, safety invariants, non-goals) and
+   decision 1 in `context/decisions.md` (the failure the project must never allow).
+2. Fill in `context/tech_stack.md` and the test command in `context/tools.md`.
+3. Sequence milestones in `context/roadmap.md`.
+4. Run `python tools/check_context.py`. It warns about every unfilled stub.
+5. With `--source-repo`: ask the user to run `git -C <DIR> init` and set a
+   repo-local identity there (for a public repo, the project account's noreply
+   address) before its first commit.
+6. Run `/scope` for track 01.
+"""
+
+ROUTER_CONTENT = """# {name}
+
+Before doing any work in this project, read `context/index.md`, then read every
+file in its **Required reading** list.
+
+Do not start or resume implementation work without reading the open track's
+file in full (`context/tracks.md` says which one is open).
+"""
+
+INDEX_CONTENT = """# Context Index
+
+Router for agents working on {name}. Paths are relative to this directory.
+
+## Required reading (every agent, every task)
+
+1. [`project.md`](./project.md): what this project is, safety invariants, non-goals.
+2. [`current_status.md`](./current_status.md): what works right now.
+3. [`file_structure.md`](./file_structure.md): where things live.
+4. [`tracks.md`](./tracks.md): open and proposed tracks.
+5. [`workflow.md`](./workflow.md): model tiers, lifecycle, review rules.
+6. The open track's file in `tracks/`, in full, if one is open.
+
+## Commands
+
+| Command | What it does |
+| :--- | :--- |
+| `/start` | Read the required reading; one-sentence summary and up to three next steps. |
+| `/scope <topic>` | Adjacency check, scoping conversation, written plan, plan review. |
+| `/review_plan [track]` | Review a plan until a review has no major corrections. |
+| `/build [track]` | Implement the approved plan, then review the build. |
+| `/review_build [track]` | Review the diff against the plan. |
+| `/close_track [track]` | Merge, update context, archive, reflect on the workflow. |
+
+Each is defined in [`commands/`](./commands/); `.claude/commands/` holds wrappers.
+
+## On demand
+
+- [`decisions.md`](./decisions.md): standing decisions. Do not re-litigate without a track.
+- [`tech_stack.md`](./tech_stack.md) and [`tools.md`](./tools.md): tooling and test commands.
+- [`roadmap.md`](./roadmap.md): milestone sequencing.
+
+## Deep storage (never loaded by default)
+
+- [`history.md`](./history.md) and [`archived_tracks/`](./archived_tracks/): closed tracks.
+- [`deferred/`](./deferred/): shelved ideas with named resumption triggers.
+- [`reference/`](./reference/): external specifications and research.
+- [`superseded/`](./superseded/): replaced drafts (provenance only).
+"""
+
+PROJECT_CONTENT = """# Project: {name}
+
+## Mission
+
+(One paragraph: what this project is, why it exists, the problem it solves.)
+
+## Core Safety Invariants
+
+The failure states this project must never allow:
+- **Rule 1**: (e.g. never delete data; verify before move)
+- **Rule 2**: (e.g. fail open; fall back on error)
+
+## Non-Goals
+
+- (Non-goal 1)
+- (Non-goal 2)
+"""
+
+STATUS_CONTENT = """# Current Status
+
+<!-- Present tense only. Keep under 150 words. Move anything no longer current
+to history.md as one line plus a link. Rewritten by /close_track. -->
+
+## Works today
+
+Context scaffolding only.
+
+## Open tracks
+
+None.
+
+## Known issues
+
+None.
+"""
+
+FILE_STRUCTURE_CONTENT = """# File Structure
+
+<!-- Short map of where things live. Updated by /close_track. -->
+
+- `context/`: project management; start at `context/index.md`.
+- `tools/`: `archive_track.py`, `check_context.py`, `review_prompt.py`.
+{source_line}- (Add source directories here as they appear.)
+"""
+
+TRACKS_CONTENT = """# Tracks
+
+`[x]` = open (being built); `[ ]` = proposed. Each entry links to its one track file.
+Format: a bullet with the bold number and name, a link to the track file, then the complexity and one sentence.
+
+## Open
+
+None.
+
+## Proposed
+
+None.
+
+## Paused
+
+None.
+"""
+
+DECISIONS_CONTENT = """# Decisions
+
+Standing decisions for {name}. Do not re-derive or re-litigate them. If one seems
+wrong, change it explicitly through a track.
+
+## 1. Primary Safety Invariant
+
+(The core invariant and why it is non-negotiable.)
+
+## 2. Testing Seam
+
+(The mock or isolation mechanism that allows fast local tests.)
+"""
+
+TECH_STACK_CONTENT = """# Tech Stack
+
+- **Language**: (version)
+- **Package manager**: (tool)
+- **Core libraries**: (list)
+- **Test runner**: (command)
+"""
+
+TOOLS_CONTENT = """# Tools
+
+## Tests
+
+```bash
+# (the test command, e.g. pytest, cargo test, npm test)
+```
+
+## Commits
+
+(Any sign-off or message conventions. Commits are made on track branches and are never pushed by an agent.){commits_note}
+
+## Context upkeep
+
+```bash
+python tools/check_context.py                                   # lint context/
+python tools/archive_track.py context/tracks/NN_slug.md --summary "One line"
+```
+
+## Reviews
+
+`tools/review_prompt.py` writes a reviewer prompt from `context/commands/` and numbers
+the round from the track's Review log:
+
+```bash
+python tools/review_prompt.py plan  context/tracks/NN_slug.md --out /tmp/plan_review.md
+python tools/review_prompt.py build context/tracks/NN_slug.md --out /tmp/build_review.md
+```
+
+Give the prompt to a Claude subagent, or run it headless with Gemini:
+
+```bash
+agy_headless --mode=readonly --model <id> --prompt-file=/tmp/plan_review.md  --output=review.md  # plan
+agy_headless --mode=review   --model <id> --prompt-file=/tmp/build_review.md --output=review.md  # build: runs tests in a disposable copy
+```
+"""
+
+ROADMAP_CONTENT = """# Roadmap
+
+Sequencing for {name}. Milestones are numbered by dependency, not schedule.
+
+## Milestone 1: Foundation
+
+- Track 01: scaffolding, configuration, baseline test suite.
+
+## Milestone 2: Core
+
+- Track 02: core logic and the primary differentiator.
+"""
+
+HISTORY_CONTENT = """# History
+
+One line per closed track, newest first, each linking to the archived track file.
+Added by `tools/archive_track.py`.
+
+## Closed tracks
+
+"""
+
+WORKFLOW_CONTENT = """# Workflow
+
+## Models
+
+All models run at **high effort**. Pick a tier, then a model in it. Claude models
+run as subagents (Agent tool, `model`, `effort: high`). Gemini models run through
+`agy_headless`: `--mode=readonly` for plan reviews, and `--mode=review` for build
+reviews, which runs the agent in a disposable copy of the project so it can run
+the tests. Generate reviewer prompts with `tools/review_prompt.py`. Check ids with
+`agy models` and edit this list when it goes stale.
+
+- **mini**: Claude Haiku; Gemini Flash-Lite
+- **standard**: Claude Sonnet (`claude-sonnet-5-5-high`); Gemini Flash (`gemini-3.8-flash-high`); Gemini Hydrogen (`gemini-4-hydrogen-high`)
+- **large**: Claude Opus (`claude-opus-5-5-high`); Gemini Carbon (`gemini-4-carbon-high`)
+
+| Step | Low | Medium | High | xHigh |
+| :--- | :--- | :--- | :--- | :--- |
+| Scoping (`/scope`) | standard | standard | large | large |
+| Plan review | standard | standard | large | large |
+| Build (`/build`) | mini | standard | standard | standard |
+| Build review | standard | standard | large | large |
+
+A reviewer is a fresh agent with no scoping context, and a different model family
+from the author where possible.
+
+## Lifecycle
+
+`scope -> review plan -> build -> review build -> close track`
+
+A track's `Status:` line moves `proposed -> approved -> building -> built -> closed`.
+`/scope` creates it as `proposed`; a plan review with no major corrections makes it
+`approved`; `/build` sets `building`, then `built` once the build review passes;
+`/close_track` sets `closed`.
+
+## Tracks
+
+- One file per track: `tracks/NN_slug.md` (snake_case), from `tracks/_template.md`.
+  The plan, review log and completion report all live in it.
+- Complexity is `Low | Medium | High | xHigh`. Touching a safety invariant in
+  `project.md` is at least High.
+- The plan opens with the motivation, so scoping, reviewers and builders all see it.
+  Every phase must trace back to it.
+
+{git_section}
+
+## Reviews
+
+- **Major** correction: the plan (or build) does not trace back to its Motivation;
+  takes the wrong approach; ignores relevant existing code or an adjacency finding;
+  or is ambiguous enough that two builders would diverge. For a build, also: code
+  that departs from the plan's intent, missing or failing tests, a broken invariant.
+  Everything else is **minor**.
+- Review, fix, and review again until a review has **no major corrections**. Minor
+  ones are fixed by the author and need no further review.
+- A build reviewer must run the full build and test suite itself (the clean-checkout
+  sequence in `tools.md`). A reviewer that cannot run commands is not used for
+  build review.
+- After **2 reviews with major corrections**, stop and give the user three options:
+  1. **Another round** with a fresh reviewer (the user may name the model).
+  2. **Approve by override.** Log a `- **Approval by user override** (<date>)` entry
+     in the Review log with the user's reason. The track then moves on as if the
+     review had passed (plan: `approved`; build: Completion report and `built`).
+  3. **Reopen** scoping (plan) or the plan itself (build).
+
+  Ask again after each further major round.
+- Log every review in the track file's Review log as
+  `- **Plan review round N** (<date>). Reviewer: <model>. Verdict: **MAJOR**.` (or
+  `Build review round N`, or `NO MAJOR`), followed by the major and minor
+  corrections and how they were handled. `tools/review_prompt.py` counts these
+  lines to number the next round.
+
+## Context upkeep
+
+- `current_status.md` stays under 150 words. Anything no longer current moves to
+  `history.md` as one line plus a link.
+- `file_structure.md` stays short.
+- `/scope` registers a track in `tracks.md`; `/build` marks it open; `/close_track`
+  does the rest. `decisions.md` and `roadmap.md` change only with the user's yes.
+- `python tools/check_context.py` must pass.
+
+## Without a human
+
+An agent running a track alone follows the same commands. Wherever a command says
+to ask the user, the agent records the question as a blocker in the track file's
+Review log and stops. It never guesses a motivation or a decision.
+"""
+
+TRACK_TEMPLATE_CONTENT = """# Track NN: <name>
+
+Status: proposed
+
+<One or two sentences: what this track delivers.>
+
+## Motivation
+
+<Why this track exists, what it enables, where it sits in the roadmap. Every phase
+below must trace back to this.>
+
+## Complexity
+
+<Low | Medium | High | xHigh>: <one sentence: why, and the main risk.>
+
+## Phases
+
+<!-- Optional first phase, for a track that depends on outside platforms, libraries
+or APIs (versions, commands, manifest keys, third-party page structure). Delete it
+otherwise. -->
+### Phase 1: Verify assumptions
+
+Goal: replace what this plan assumes about <platforms> with checked facts before any code depends on them.
+
+- Fill in the table from official docs, a throwaway experiment outside the repo, or the live system, not from memory. Record it in this file. Why: a wrong assumption is expensive once code depends on it.
+- If any answer contradicts the plan, stop and ask the user. Do not work around it silently.
+
+| Assumption | Answer | Evidence |
+|---|---|---|
+| <version, command, API or behaviour a later phase relies on> | | |
+
+Verify: every row has an answer and evidence (a URL, or a command and its output).
+
+### Phase 2: <name>
+
+Goal: <one sentence>
+
+- <file-level step>. Why: <reason>. Reuse: <existing code or doc this builds on, or "none found">.
+
+Verify: <the tests and checks that show this phase is done>
+
+### Phase 3: <name>
+
+## Review log
+
+<!-- Appended by /review_plan and /review_build. One entry per review:
+`- **Plan review round N** (<date>). Reviewer: <model>. Verdict: **MAJOR** or **NO MAJOR**.`
+(or `Build review round N`), then the major and minor corrections and how they were
+handled. A user override is logged as `- **Approval by user override** (<date>)` with
+the reason. -->
+
+
+## Completion report
+
+<!-- Written by /build after the build review passes: what shipped, deviations from the plan, follow-ups. -->
+"""
+
+CMD_START = """# /start
+
+Orient a human or agent at the start of a session. Read-only.
+
+1. Read `context/index.md`, then every file in its Required Reading list, in full
+   (including the open track's file, if one is open).
+2. Run `git status -sb`, and `python tools/check_context.py` if it exists.
+3. Reply with exactly:
+   - One sentence: what the project is and where it stands.
+   - Up to three bullets of recommended next steps, each naming the command to run.
+   - Only if something is wrong, one line starting `Drift:` (check_context
+     findings, a dirty tree, a branch that contradicts `tracks.md`).
+
+Write nothing. Stop after the reply.
+"""
+
+CMD_SCOPE = """# /scope <topic>
+
+Turn a topic into an approved plan. Tier: see `workflow.md` (standard, or large for
+High and xHigh). A human is expected in the loop; in an unattended run, follow the
+"Without a human" rule in `workflow.md`.
+
+## 1. Clarify
+
+Read the required reading. If the topic is ambiguous, ask what you need to restate
+it in two sentences, and confirm the restatement.
+
+## 2. Pre-scope adjacency check
+
+Before any design talk, look for existing work that should shape this track:
+`file_structure.md`, `roadmap.md`, `decisions.md`, `history.md`, `archived_tracks/`,
+`deferred/`, `reference/`, and the source code (grep, then read). When an earlier
+component, plan or design already covers related logic, read it in full and build on
+it. Do not start from scratch.
+
+Present a table: **Prior thing | Relationship (reuses / extends / conflicts / informs)
+| Implication**. If nothing is relevant, say so and name what you searched.
+
+## 3. Outline and questions
+
+Give a short outline of the approach, then the first round of questions. Ask as many
+rounds as the track needs; do not guess. Rules:
+
+- Pin down the **motivation** first, especially where the track belongs to a larger
+  plan in the roadmap. Ask until it is clear.
+- When in doubt, offer default suggestions derived from the motivation.
+- Cover what is not obvious: non-goals, the simplest alternative (including doing
+  nothing), failure modes, how it will be tested, reversibility, effects on other
+  components.
+- The user decides. Give a recommendation with each question.
+
+## 4. Write the plan
+
+When the questions are settled, copy `tracks/_template.md` to `tracks/NN_slug.md`
+(next free number, snake_case) and fill it in:
+
+- Motivation first, high level, so every later reader sees why.
+- Complexity with one sentence of justification.
+- Phases that are granular, motivated and clear enough for a mini or standard model
+  to build without guessing. Cite the adjacency findings in the steps (the `Reuse:`
+  field). Every phase ends with a `Verify:` line.
+- If the track depends on outside platforms, libraries or APIs, keep the template's
+  optional "Verify assumptions" first phase, and list in it every fact a later phase
+  relies on. Otherwise delete it.
+- Anything that should become a standing decision is noted in the relevant phase;
+  `decisions.md` itself changes only with the user's yes.
+
+Add the track under **Proposed** in `tracks.md`.
+
+## 5. Review
+
+Run `/review_plan` on the new file. Repeat until a review has no major corrections
+(see `workflow.md`). Then set `Status: approved`.
+
+## 6. Stop
+
+Tell the user the track is approved and name the file. Offer to commit the plan to
+`main` (`/build` needs a clean tree). Do not start building.
+"""
+
+CMD_REVIEW_PLAN = """# /review_plan [track]
+
+Review a track plan. Default track: the one with `Status: proposed`. Tier: see
+`workflow.md`, by the track's complexity.
+
+## Reviewer
+
+Spawn a fresh reviewer (no scoping context, read-only). Generate its prompt with
+`python tools/review_prompt.py plan context/tracks/NN_slug.md`, which numbers the
+round from the Review log. The reviewer reads the required reading and the track
+file in full, then:
+
+1. **Motivation trace.** Re-derive the approach from the Motivation alone. Does every
+   phase trace back to it? Is anything missing that the motivation requires?
+2. **Adjacency.** Search the code, `decisions.md`, `history.md`, `archived_tracks/`
+   and `reference/` independently. Does the plan reuse or build on what already
+   exists, and are its claims about existing code true?
+3. **Buildability.** Could a mini or standard model follow each phase without
+   guessing? Are files, interfaces and tests named?
+4. **Complexity.** Is the rating justified, and does the floor rule in `workflow.md` hold?
+5. **Verification.** Does every phase end in a concrete `Verify:`?
+
+Output: **Major** corrections (a list, each with why), **Minor** corrections (a
+list), and a verdict: `NO MAJOR` or `MAJOR`. Definitions are in `workflow.md`.
+
+## Author
+
+Append the review to the track's Review log (format in `workflow.md`). Apply every
+correction. If the verdict was `MAJOR`, run the review again. If it was `NO MAJOR`,
+set `Status: approved` and stop. After 2 reviews with major corrections, stop and
+give the user the three options in `workflow.md` (another round, approve by
+override, or reopen scoping).
+"""
+
+CMD_BUILD = """# /build [track]
+
+Implement an approved plan. Default track: the one with `Status: approved`. Tier:
+see `workflow.md` (mini for Low, standard otherwise).
+
+## Preconditions
+
+- `Status: approved`.
+- `git status` is clean. If it is not, stop and tell the user. Do not stash for them.
+- On `main`, or the branch the track will merge into.
+
+## Steps
+
+1. Create the branch: `git switch -c track_<file stem>`. If other work is in
+   progress, use a worktree: `git worktree add ../<repo>_<stem> -b track_<stem>`.
+2. Set `Status: building`, move the track to **Open** in `tracks.md` (`[x]`), commit.
+3. For each phase, in order:
+   - Do exactly what the steps say. Write the tests the phase's `Verify:` names; run
+     them with the command in `tools.md`.
+   - If you must deviate, add one `Deviation:` line to the phase explaining why. If
+     the deviation changes the plan's intent, stop and ask (record it as a blocker if
+     unattended).
+   - Commit at the end of the phase. Never push.
+4. When all phases are done, run the full test suite.
+5. Run `/review_build`. Repeat until a review has no major corrections.
+6. Write the Completion report in the track file: what shipped, deviations,
+   follow-ups, and test results. Set `Status: built` and commit.
+7. Tell the user to run `/close_track`.
+"""
+
+CMD_BUILD_TWO_REPO = """# /build [track]
+
+Implement an approved plan. Default track: the one with `Status: approved`. Tier:
+see `workflow.md` (mini for Low, standard otherwise).
+
+## Preconditions
+
+- `Status: approved`.
+- `git status` is clean in both repos (the context repo at the root and `{src}/`).
+  If not, stop and tell the user. Do not stash for them.
+- `{src}/` is on `main`, or the branch the track will merge into, and has a
+  repo-local git identity (see `workflow.md` Git). If it has none, stop and ask.
+
+## Steps
+
+1. In `{src}/`, create the branch: `git switch -c track_<file stem>`. If other
+   work is in progress, use a worktree: `git worktree add ../{src}_<stem> -b
+   track_<stem>`.
+2. Set `Status: building`, move the track to **Open** in `tracks.md` (`[x]`), commit
+   in the context repo.
+3. For each phase, in order:
+   - Do exactly what the steps say. Write the tests the phase's `Verify:` names; run
+     them with the command in `tools.md`.
+   - If you must deviate, add one `Deviation:` line to the phase explaining why. If
+     the deviation changes the plan's intent, stop and ask (record it as a blocker if
+     unattended).
+   - Commit the code at the end of the phase in `{src}/`, following the source-repo
+     wording rule in `workflow.md`. Commit any track-file changes (such as
+     `Deviation:` lines) in the context repo. Never push.
+4. When all phases are done, run the full test suite.
+5. Run `/review_build`. Repeat until a review has no major corrections.
+6. Write the Completion report in the track file: what shipped, deviations,
+   follow-ups, and test results. Set `Status: built` and commit in the context repo.
+7. Tell the user to run `/close_track`.
+"""
+
+CMD_REVIEW_BUILD = """# /review_build [track]
+
+Review a finished build against its plan. Default track: the one with
+`Status: building`. Tier: see `workflow.md`, by the track's complexity.
+
+## Reviewer
+
+Spawn a fresh reviewer (no build context). Generate its prompt with
+`python tools/review_prompt.py build context/tracks/NN_slug.md`. The reviewer must
+not change tracked files or git state, but it must be able to run commands: it runs
+the full clean-checkout sequence in `tools.md` (install, compile, build, test) and
+reports the results. A Claude subagent can do this. For Gemini, use `agy_headless
+--mode=review`, which works in a disposable copy. A reviewer that cannot run
+commands is not used for build review. It reads the required reading and the track
+file in full, then reads `{git} diff main...HEAD` and checks:
+
+1. **Fidelity.** Does the code do what the plan intends, phase by phase? List every
+   departure, and whether the track file's `Deviation:` lines explain it.
+2. **Tests.** Does every phase's `Verify:` have a test, and do they pass when the
+   reviewer runs them? Are failure paths covered? Are any tests vacuous?
+3. **Invariants.** Are `project.md` and `decisions.md` still true of the code?
+4. **Scope.** Is there code the plan did not ask for?
+
+Output: **Major** corrections, **Minor** corrections, the test run, and a verdict:
+`NO MAJOR` or `MAJOR`.
+
+## Author
+
+Append the review to the track's Review log (format in `workflow.md`), fix every
+correction, and re-run the tests. If the verdict was `MAJOR`, review again. If `NO
+MAJOR`, stop. After 2 reviews with major corrections, stop and give the user the
+three options in `workflow.md` (another round, approve by override, or reopen the
+plan).
+"""
+
+CMD_CLOSE_TRACK = """# /close_track [track]
+
+Finish a built track and fold what it taught back into the project. Default track:
+the one with `Status: built`. Confirm each outward step with the user.
+
+## Preconditions
+
+`Status: built`, the build review has no major corrections (or the user approved by
+override), the tree is clean.
+
+## Steps
+
+1. **Merge** (ask first). From `main`: `git merge --ff-only track_<stem>`. If `main`
+   has moved, rebase the track branch first and re-run the tests. For a worktree,
+   remove it afterwards. Delete the merged branch. Never push.
+2. **Archive.** `python tools/archive_track.py context/tracks/NN_slug.md --summary
+   "<one line>"`. It sets `Status: closed`, moves the file to `archived_tracks/`,
+   drops it from `tracks.md` and adds a line to `history.md`.
+3. **Update context.**
+   - `current_status.md`: rewrite it under 150 words. Move anything no longer
+     current to `history.md` as one line plus a link.
+   - `file_structure.md`: reflect new or moved files. Keep it short.
+   - `roadmap.md`, `decisions.md`, `tech_stack.md`, `tools.md`: show the user the
+     proposed change and apply it only on their yes.
+4. **Check.** `python tools/check_context.py` must pass.
+5. **Reflect on the workflow.** Look at this track's review log and completion
+   report. Did scoping miss something a review caught? Did any command or rule
+   cause confusion or wasted work? Propose specific edits to `workflow.md` or
+   `commands/`, or say there are none. Apply them only on the user's yes, and add a
+   line to the track's Completion report noting what changed.
+6. **Commit** the context updates on `main` (not pushed).
+"""
+
+CMD_CLOSE_TRACK_TWO_REPO = """# /close_track [track]
+
+Finish a built track and fold what it taught back into the project. Default track:
+the one with `Status: built`. Confirm each outward step with the user.
+
+## Preconditions
+
+`Status: built`, the build review has no major corrections (or the user approved by
+override), both trees are clean.
+
+## Steps
+
+1. **Clean the source history** (ask first). Check the track branch for anything
+   the source-repo wording rule in `workflow.md` forbids: `git -C {src} log
+   main..HEAD`, plus `git -C {src} log -p main..HEAD` for comments added and later
+   removed. Offer to squash the branch into one commit with a product-focused
+   message (`git -C {src} reset --soft main`, then `git -C {src} commit -s`, then
+   confirm the tree matches the tested commit), or to keep the commits as they are.
+   Nothing has been pushed, so this is safe.
+2. **Merge** (ask first). In `{src}/`, from `main`: `git merge --ff-only
+   track_<stem>`. If `main` has moved, rebase the track branch first and re-run the
+   tests. For a worktree, remove it afterwards. Delete the merged branch. Never push.
+3. **Archive.** `python tools/archive_track.py context/tracks/NN_slug.md --summary
+   "<one line>"`. It sets `Status: closed`, moves the file to `archived_tracks/`,
+   drops it from `tracks.md` and adds a line to `history.md`.
+4. **Update context.**
+   - `current_status.md`: rewrite it under 150 words. Move anything no longer
+     current to `history.md` as one line plus a link.
+   - `file_structure.md`: reflect new or moved files. Keep it short.
+   - `roadmap.md`, `decisions.md`, `tech_stack.md`, `tools.md`: show the user the
+     proposed change and apply it only on their yes.
+5. **Check.** `python tools/check_context.py` must pass.
+6. **Reflect on the workflow.** Look at this track's review log and completion
+   report. Did scoping miss something a review caught? Did any command or rule
+   cause confusion or wasted work? Propose specific edits to `workflow.md` or
+   `commands/`, or say there are none. Apply them only on the user's yes, and add a
+   line to the track's Completion report noting what changed.
+7. **Commit** the context updates in the context repo on `main` (not pushed).
+"""
+
+GIT_SECTION_SINGLE = """## Git
+
+- `/build` needs a clean working tree, so `git diff main` is exactly the track.
+  Commit or stash first. The approved plan is committed before building.
+- Branch `track_<file stem>` from `main`. If other work is in progress, use a
+  worktree (`git worktree add ../<repo>_<stem> -b track_<stem>`) instead. It is
+  merged back and removed at `/close_track`.
+- Commit at the end of each phase. Merge with `git merge --ff-only` at
+  `/close_track`. An agent never pushes."""
+
+GIT_SECTION_TWO_REPO = """## Git
+
+Two repositories. The **context repo** (the project root) is private and holds
+`context/`, `tools/`, `.claude/` and `CLAUDE.md`. The **source repo** (`{src}/`,
+ignored by the context repo) can be public and holds only the product. Nothing from
+`context/` ever enters the source repo, including its history.
+
+- Context repo: commits on `main` only (plans, track files, status). No track
+  branches. The approved plan is committed here before building.
+- Source repo: `/build` needs both working trees clean, so `git -C {src} diff
+  main` is exactly the track. Branch `track_<file stem>` from `main`. If other
+  work is in progress, use a worktree (`git -C {src} worktree add ../{src}_<stem>
+  -b track_<stem>`); it is merged back and removed at `/close_track`.
+- **Source-repo wording rule.** Code, comments and commit messages in the source
+  repo never mention tracks, phases, reviews, rounds, `context/` or any context
+  file. Describe the product change instead.
+- **Identity.** The source repo has a repo-local git identity (`git -C {src}
+  config user.name` / `user.email`), set by the user before its first commit. For a
+  public repo, use the project account's noreply address, not a personal one. An
+  agent never changes it.
+- Commit at the end of each phase in the source repo. At `/close_track`, offer to
+  squash the track into one product-focused commit, then merge with `git merge
+  --ff-only`. An agent never pushes either repo."""
+
+COMMANDS = {
+    "start": ("Read the required reading, then summarise the project and suggest next steps", CMD_START),
+    "scope": ("Scope a track: adjacency check, questions, written plan, plan review", CMD_SCOPE),
+    "review_plan": ("Review a track plan until a review has no major corrections", CMD_REVIEW_PLAN),
+    "build": ("Implement an approved track plan, then review the build", CMD_BUILD),
+    "review_build": ("Review a finished build against its plan", CMD_REVIEW_BUILD),
+    "close_track": ("Merge, update context, archive the track and reflect on the workflow", CMD_CLOSE_TRACK),
+}
+
+# Commands that differ when the product lives in a separate source repo.
+TWO_REPO_COMMANDS = {
+    "build": CMD_BUILD_TWO_REPO,
+    "close_track": CMD_CLOSE_TRACK_TWO_REPO,
+}
+
+WRAPPER_CONTENT = """---
+description: {description}
+---
+
+Read `context/commands/{name}.md` in full and follow it.
+
+Arguments: $ARGUMENTS
+"""
+
+ARCHIVE_SCRIPT_CONTENT = r'''#!/usr/bin/env python3
+"""archive_track.py - close a track: move it to archived_tracks/, drop it from
+tracks.md and add a one-line entry to history.md."""
+import argparse, os, re, sys
+
+
+def strip_track_entry(lines, filename):
+    """Drop the track's bullet from tracks.md, plus its indented continuation lines.
+
+    Matches the exact link target (tracks/<filename>) so 01_x.md never matches 101_x.md.
+    """
+    needle = f"tracks/{filename})"
+    out, skipping = [], False
+    for line in lines:
+        if skipping:
+            if line.strip() and line[:1] in (" ", "\t"):
+                continue
+            skipping = False
+        if needle in line:
+            skipping = True
+            continue
+        out.append(line)
+    return out
+
+
+def restore_none(lines):
+    """Put 'None.' back under any '## ' section that has been emptied."""
+    out = []
+    for i, line in enumerate(lines):
+        out.append(line)
+        if line.startswith("## "):
+            rest = []
+            for nxt in lines[i + 1:]:
+                if nxt.startswith("## "):
+                    break
+                rest.append(nxt)
+            if not any(r.strip() for r in rest):
+                out.append("\nNone.\n")
+    return out
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Archive a closed track.")
+    parser.add_argument("track_file", help="Path to the track file in context/tracks/")
+    parser.add_argument("--summary", "-s", default="", help="One line for history.md")
+    parser.add_argument("--dry-run", "-n", action="store_true",
+                        help="Report what would change and write nothing")
+    parser.add_argument("--force", action="store_true",
+                        help="Overwrite an existing file in archived_tracks/")
+    args = parser.parse_args()
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    track_path = os.path.abspath(args.track_file)
+    if not os.path.isfile(track_path):
+        sys.exit(f"Error: track file not found: {track_path}")
+
+    filename = os.path.basename(track_path)
+    ctx = os.path.join(repo_root, "context")
+    archived_dir = os.path.join(ctx, "archived_tracks")
+    tracks_md = os.path.join(ctx, "tracks.md")
+    history_md = os.path.join(ctx, "history.md")
+    dest_path = os.path.join(archived_dir, filename)
+
+    if os.path.exists(dest_path) and not args.force:
+        sys.exit(f"Error: {dest_path} already exists. Re-run with --force to overwrite.")
+
+    with open(track_path, "r", encoding="utf-8") as f:
+        content = f.read()
+
+    m = re.search(r"^#\s*Track(?:\s+\d+)?:\s*(.+)$", content, re.MULTILINE)
+    title = m.group(1).strip() if m else filename[:-3]
+    content = re.sub(r"^Status:\s*.*$", "Status: closed", content, count=1, flags=re.MULTILINE)
+
+    lines, new_tracks = [], None
+    if os.path.isfile(tracks_md):
+        with open(tracks_md, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+        kept = strip_track_entry(lines, filename)
+        if len(kept) != len(lines):
+            new_tracks = restore_none(kept)
+        else:
+            print(f"Warning: no entry for {filename} found in tracks.md")
+
+    new_hist = None
+    if os.path.isfile(history_md):
+        with open(history_md, "r", encoding="utf-8") as f:
+            hist = f.read()
+        summary = " ".join((args.summary or "closed").split())
+        entry = f"- **{title}**: {summary} ([detail](./archived_tracks/{filename}))\n"
+        marker = "## Closed tracks"
+        if marker in hist:
+            head, tail = hist.split(marker, 1)
+            new_hist = head + marker + "\n\n" + entry + tail.lstrip("\n")
+        else:
+            new_hist = hist.rstrip("\n") + "\n\n" + marker + "\n\n" + entry
+
+    if args.dry_run:
+        print(f"[dry-run] archive: {filename} -> context/archived_tracks/{filename}")
+        print(f"[dry-run] delete:  {track_path}")
+        if new_tracks is not None:
+            print("[dry-run] tracks.md: drop the entry")
+        if new_hist is not None:
+            print(f"[dry-run] history.md: add a line for {title}")
+        return
+
+    os.makedirs(archived_dir, exist_ok=True)
+    with open(dest_path, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.remove(track_path)
+    print(f"Archived: {filename}")
+
+    if new_tracks is not None:
+        with open(tracks_md, "w", encoding="utf-8") as f:
+            f.writelines(new_tracks)
+        print("Updated: tracks.md")
+
+    if new_hist is not None:
+        with open(history_md, "w", encoding="utf-8") as f:
+            f.write(new_hist)
+        print("Updated: history.md")
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+CHECK_SCRIPT_CONTENT = r'''#!/usr/bin/env python3
+"""check_context.py - lint the context/ directory. Exit 1 if anything FAILs.
+
+Checks: snake_case names, current_status.md under 150 words, dead relative links,
+tracks.md matching tracks/, unfilled stubs, and the git branch matching tracks.md.
+"""
+import os, re, subprocess, sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CTX = os.path.join(ROOT, "context")
+MAX_STATUS_WORDS = 150
+MAX_STRUCTURE_WORDS = 300
+fails, warns = [], []
+
+
+def read(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def words(path):
+    """Word count excluding headings and HTML comments."""
+    text = re.sub(r"<!--.*?-->", "", read(path), flags=re.S)
+    return sum(len(l.split()) for l in text.splitlines() if not l.startswith("#"))
+
+
+def md_files():
+    for d, _, fs in os.walk(CTX):
+        for f in fs:
+            if f.endswith(".md"):
+                yield os.path.join(d, f)
+
+
+if not os.path.isdir(CTX):
+    sys.exit("FAIL: no context/ directory")
+
+# 1. snake_case names
+for d, dirs, fs in os.walk(CTX):
+    for n in dirs + fs:
+        if "-" in n:
+            fails.append(f"name has a hyphen (use snake_case): {os.path.relpath(os.path.join(d, n), ROOT)}")
+
+# 2. word caps
+status = os.path.join(CTX, "current_status.md")
+if os.path.isfile(status) and words(status) > MAX_STATUS_WORDS:
+    fails.append(f"current_status.md is {words(status)} words (limit {MAX_STATUS_WORDS})")
+structure = os.path.join(CTX, "file_structure.md")
+if os.path.isfile(structure) and words(structure) > MAX_STRUCTURE_WORDS:
+    warns.append(f"file_structure.md is {words(structure)} words (aim for under {MAX_STRUCTURE_WORDS})")
+
+# 3. dead relative links (superseded/ is provenance and may point at old names)
+link_re = re.compile(r"\]\(([^)#\s]+)(?:#[^)]*)?\)")
+for path in md_files():
+    if os.sep + "superseded" + os.sep in path:
+        continue
+    for target in link_re.findall(read(path)):
+        if re.match(r"[a-z]+:", target):
+            continue
+        if not os.path.exists(os.path.normpath(os.path.join(os.path.dirname(path), target))):
+            fails.append(f"dead link in {os.path.relpath(path, ROOT)}: {target}")
+
+# 4. tracks.md vs tracks/
+tracks_md = os.path.join(CTX, "tracks.md")
+tracks_dir = os.path.join(CTX, "tracks")
+open_stems = []
+if os.path.isfile(tracks_md):
+    body = read(tracks_md)
+    listed = set(re.findall(r"tracks/([A-Za-z0-9_]+\.md)\)", body))
+    open_stems = re.findall(r"^- \[x\].*?tracks/([A-Za-z0-9_]+)\.md\)", body, re.M)
+    for f in sorted(listed):
+        if not os.path.isfile(os.path.join(tracks_dir, f)):
+            fails.append(f"tracks.md lists tracks/{f}, which does not exist")
+    if os.path.isdir(tracks_dir):
+        for f in sorted(os.listdir(tracks_dir)):
+            if f.endswith(".md") and not f.startswith("_") and f not in listed:
+                warns.append(f"tracks/{f} is not listed in tracks.md")
+
+# 5. unfilled stubs in the top-level context files
+stub_re = re.compile(r"\((?:Specify|Explain|One paragraph|Non-goal \d|Rule \d|the test command|version\)|tool\)|list\)|command\))")
+for f in sorted(os.listdir(CTX)):
+    p = os.path.join(CTX, f)
+    if f.endswith(".md") and os.path.isfile(p) and stub_re.search(read(p)):
+        warns.append(f"{f} still has unfilled stubs")
+
+# 6. branch vs tracks.md
+try:
+    branch = subprocess.run(["git", "-C", ROOT, "branch", "--show-current"],
+                            capture_output=True, text=True).stdout.strip()
+except OSError:
+    branch = ""
+if branch.startswith("track_") and branch[len("track_"):] not in open_stems:
+    warns.append(f"on branch {branch}, but tracks.md does not list that track as open")
+
+for m in fails:
+    print("FAIL:", m)
+for m in warns:
+    print("WARN:", m)
+if not fails and not warns:
+    print("ok: context/ is consistent")
+sys.exit(1 if fails else 0)
+'''
+
+REVIEW_PROMPT_SCRIPT_CONTENT = r'''#!/usr/bin/env python3
+"""review_prompt.py - write a fresh reviewer's prompt for /review_plan or /review_build.
+
+    python tools/review_prompt.py plan  context/tracks/NN_slug.md [--out FILE]
+    python tools/review_prompt.py build context/tracks/NN_slug.md [--out FILE]
+
+The round number comes from the track's Review log (lines like
+`- **Plan review round 2** ...`), so it is never copied by hand. The reviewer's
+instructions are the "## Reviewer" section of context/commands/review_<kind>.md.
+"""
+import argparse, os, re, sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SOURCE_REPO = "@@SOURCE_REPO@@"  # set by context_init --source-repo; empty for one repo
+
+
+def section(text, heading):
+    m = re.search(rf"^## {re.escape(heading)}\s*$(.*?)(?=^## |\Z)", text, re.M | re.S)
+    return m.group(1).strip() if m else ""
+
+
+def next_round(track_text, kind):
+    label = "Plan" if kind == "plan" else "Build"
+    rounds = [int(n) for n in re.findall(rf"\*\*{label} review round (\d+)\*\*", track_text)]
+    return max(rounds, default=0) + 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Write a reviewer prompt.")
+    ap.add_argument("kind", choices=["plan", "build"])
+    ap.add_argument("track_file", help="context/tracks/NN_slug.md")
+    ap.add_argument("--round", type=int, help="Override the round number")
+    ap.add_argument("--note", default="", help="Extra context from the author, appended verbatim")
+    ap.add_argument("--out", help="Write here instead of stdout")
+    args = ap.parse_args()
+
+    track = os.path.abspath(args.track_file)
+    if not os.path.isfile(track):
+        sys.exit(f"Error: track file not found: {track}")
+    with open(track, encoding="utf-8") as f:
+        track_text = f.read()
+    cmd_path = os.path.join(ROOT, "context", "commands", f"review_{args.kind}.md")
+    with open(cmd_path, encoding="utf-8") as f:
+        reviewer = section(f.read(), "Reviewer")
+    git = f"git -C {SOURCE_REPO}" if SOURCE_REPO else "git"
+    reviewer = reviewer.replace("{git}", git)
+    rnd = args.round or next_round(track_text, args.kind)
+    rel_track = os.path.relpath(track, ROOT)
+    what = "plan" if args.kind == "plan" else "build"
+    no_context = "scoping" if args.kind == "plan" else "build"
+
+    lines = [
+        f"You are a fresh {what} reviewer for the project at {ROOT}. You have no {no_context} context.",
+        f"This is {what} review round {rnd}.",
+    ]
+    if rnd > 1:
+        lines.append(f"Earlier rounds are in the track file's Review log. Review the {what} as it now "
+                     "stands, independently; do not just re-check earlier items.")
+    lines += [
+        "",
+        f"Paths below are relative to {ROOT}.",
+        "",
+        "## Read first, in full",
+        "1. CLAUDE.md, context/index.md and every file in its Required reading list. "
+        "context/workflow.md defines Major and Minor corrections; use those definitions exactly.",
+        f"2. {rel_track}: the track under review, including every `Deviation:` line and the Review log.",
+        "3. context/decisions.md, context/tech_stack.md and context/tools.md.",
+    ]
+    if args.kind == "build":
+        lines.append(f"4. The whole change: `{git} diff main...HEAD` and `{git} log main..HEAD`. "
+                     "Read the changed files in full, not only the hunks.")
+    lines += ["", f"## Your instructions (from context/commands/review_{args.kind}.md)", "", reviewer, "", "## Rules"]
+    if args.kind == "plan":
+        lines.append("Do not create, edit or delete any file, and do not change git state.")
+    else:
+        lines.append("Do not change tracked files or git state (no commit, checkout, reset, stash, branch). "
+                     "Run the full clean-checkout sequence in context/tools.md (it writes only ignored "
+                     "build output) and report the results. Probe edits belong in a scratch copy, never "
+                     "in the project.")
+    if args.note:
+        lines += ["", "## Note from the author", args.note]
+    lines += [
+        "",
+        "## Output format (exactly; this is your entire answer)",
+        "### Major corrections",
+        "Numbered. Each with location, the problem, why it is Major per workflow.md, and the concrete fix. \"None.\" if none.",
+        "### Minor corrections",
+        "Numbered, each with a concrete fix. \"None.\" if none.",
+    ]
+    if args.kind == "build":
+        lines += ["### Test run", "The commands you ran and their pass/fail summary, with counts."]
+    lines += ["### Verdict", "Exactly `NO MAJOR` or `MAJOR`.", ""]
+
+    prompt = "\n".join(lines)
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as f:
+            f.write(prompt)
+        print(f"{what} review round {rnd} prompt -> {args.out}")
+    else:
+        sys.stdout.write(prompt)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+STUB_INDEXES = {
+    "context/archived_tracks/index.md": "# Archived Tracks\n",
+    "context/deferred/index.md": "# Deferred\n\nShelved ideas, each with a named resumption trigger.\n",
+    "context/reference/index.md": "# Reference\n\nExternal specifications and research.\n",
+    "context/superseded/index.md": "# Superseded\n\nReplaced drafts, kept for provenance only.\n",
+}
+
+
+def fill(text, values):
+    for key, value in values.items():
+        text = text.replace("{" + key + "}", value)
+    return text
+
+
+def placeholder_values(project_name, source_repo):
+    src = source_repo or ""
+    if src:
+        git_section = GIT_SECTION_TWO_REPO
+        commits_note = (
+            f"\n\n`{src}/` has a repo-local git identity, set by the user (for a public repo, the "
+            "project account's noreply address). Never commit there under a personal identity, "
+            "and never change that config.")
+        source_line = f"- `{src}/`: the source repo, with its own `.git`, ignored by this one.\n"
+        git = f"git -C {src}"
+    else:
+        git_section = GIT_SECTION_SINGLE
+        commits_note = ""
+        source_line = ""
+        git = "git"
+    # Order matters: sections that contain {src} are inserted before {src} is filled.
+    return {
+        "git_section": git_section,
+        "commits_note": commits_note,
+        "source_line": source_line,
+        "src": src,
+        "git": git,
+        "name": project_name,
+    }
+
+
+def init_context(target_dir, project_name, source_repo=None):
+    target = os.path.abspath(target_dir)
+    print(f"Initializing Context in: {target} (Project: {project_name})")
+    if source_repo:
+        source_repo = source_repo.strip("/")
+        if not source_repo or "/" in source_repo or source_repo.startswith("."):
+            sys.exit("Error: --source-repo must be a plain directory name inside the target, e.g. myproduct")
+
+    dirs = [
+        "context/tracks",
+        "context/archived_tracks",
+        "context/commands",
+        "context/deferred",
+        "context/reference",
+        "context/superseded",
+        "tools",
+        ".claude/commands",
+    ]
+    if source_repo:
+        dirs.append(source_repo)
+    for d in dirs:
+        os.makedirs(os.path.join(target, d), exist_ok=True)
+
+    files = {
+        "CLAUDE.md": ROUTER_CONTENT,
+        "context/index.md": INDEX_CONTENT,
+        "context/project.md": PROJECT_CONTENT,
+        "context/current_status.md": STATUS_CONTENT,
+        "context/file_structure.md": FILE_STRUCTURE_CONTENT,
+        "context/tracks.md": TRACKS_CONTENT,
+        "context/decisions.md": DECISIONS_CONTENT,
+        "context/tech_stack.md": TECH_STACK_CONTENT,
+        "context/tools.md": TOOLS_CONTENT,
+        "context/roadmap.md": ROADMAP_CONTENT,
+        "context/history.md": HISTORY_CONTENT,
+        "context/workflow.md": WORKFLOW_CONTENT,
+        "context/tracks/_template.md": TRACK_TEMPLATE_CONTENT,
+        "tools/archive_track.py": ARCHIVE_SCRIPT_CONTENT,
+        "tools/check_context.py": CHECK_SCRIPT_CONTENT,
+        "tools/review_prompt.py": REVIEW_PROMPT_SCRIPT_CONTENT,
+    }
+    files.update(STUB_INDEXES)
+    for name, (description, body) in COMMANDS.items():
+        if source_repo and name in TWO_REPO_COMMANDS:
+            body = TWO_REPO_COMMANDS[name]
+        files[f"context/commands/{name}.md"] = body
+        files[f".claude/commands/{name}.md"] = WRAPPER_CONTENT.replace(
+            "{description}", description).replace("{name}", name)
+
+    values = placeholder_values(project_name, source_repo)
+    for rel_path, content in files.items():
+        p = os.path.join(target, rel_path)
+        if os.path.exists(p):
+            continue
+        if rel_path.endswith(".py"):
+            content = content.replace("@@SOURCE_REPO@@", source_repo or "")
+        else:
+            content = fill(content, values)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(content)
+
+    for script in ("tools/archive_track.py", "tools/check_context.py", "tools/review_prompt.py"):
+        try:
+            os.chmod(os.path.join(target, script), 0o755)
+        except OSError:
+            pass
+
+    if source_repo:
+        ignore_line = f"/{source_repo}/"
+        gitignore = os.path.join(target, ".gitignore")
+        if not os.path.exists(gitignore):
+            with open(gitignore, "w", encoding="utf-8") as f:
+                f.write(ignore_line + "\n")
+        else:
+            with open(gitignore, encoding="utf-8") as f:
+                present = ignore_line in f.read().split()
+            if not present:
+                print(f"Note: add `{ignore_line}` to .gitignore so the context repo ignores the source repo.")
+
+    print("Context scaffolding complete.")
+    if source_repo:
+        print(f"Source repo: run `git -C {source_repo} init`, then set its identity before the first "
+              f"commit: `git -C {source_repo} config user.name ...` and `user.email ...` "
+              "(for a public repo, the project account's noreply address).")
+    print("Next: have an agent follow the post-initialisation checklist in `context_init --help`.")
+
+
+if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
+    if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
+        print(README_TEXT)
+        sys.exit(0)
+
+    parser = argparse.ArgumentParser(
+        description="Scaffold the Context framework into a repository",
+        add_help=False,
+    )
+    parser.add_argument("--help-short", action="help", help="Show short help message with flags")
+    parser.add_argument("--target-dir", default=".", help="Target project directory")
+    parser.add_argument("--name", default="My Project", help="Project name")
+    parser.add_argument("--source-repo", metavar="DIR",
+                        help="Keep the product in a separate git repo at DIR (inside the target), "
+                             "ignored by the private context repo")
+    args = parser.parse_args()
+    init_context(args.target_dir, args.name, args.source_repo)

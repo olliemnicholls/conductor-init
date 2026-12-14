@@ -1,33 +1,33 @@
-# conductor-init
+# context-init
 
-A scaffolder that drops a file-based project-management framework into a
-repository, so an agent reads the same plan, the same standing decisions and the
-same review gates on every invocation instead of rediscovering them from chat.
+A scaffolder that drops a file-based project-management framework, **Context**,
+into a repository, so an agent reads the same plan, the same standing decisions
+and the same review rules on every run instead of rediscovering them from chat.
 One Python script, standard library only, no network access.
 
-This is **not** the Gemini CLI `conductor` extension
-(`github.com/gemini-cli-extensions/conductor`). It borrows that project's
-`conductor/` directory convention and the word "track", and diverges from there:
-flat `tracks/<name>.md` files rather than per-track folders, explicit Tier 1/2/3
-token budgets, and Phase 0 / Phase T / Phase F review gates. The two layouts are
-not compatible — if you have that extension installed, agents will read the
-wrong schema. Pick one.
+The backbone is scope, review plan, build, review build, close track. Humans
+drive it with slash commands (`/start`, `/scope`, `/build`, `/close_track`, ...);
+an agent can run a track start to finish by following the same command files.
+
+Context was formerly called Conductor. It is not the Gemini CLI `conductor`
+extension (`github.com/gemini-cli-extensions/conductor`), which uses a different
+layout. If you have that extension installed, agents may read the wrong schema.
 
 ## Prerequisites
 
-- `python3` — the only hard requirement.
-- `git` — the track lifecycle is branch-per-track.
-- Antigravity (`agy`) — optional, see below.
+- `python3`: the only hard requirement.
+- `git`: the track lifecycle is branch-per-track.
+- Antigravity (`agy`): optional, see below.
 
 ## Install
 
 ```bash
-git clone <this repo> conductor-init
-cd conductor-init
+git clone <this repo> context-init
+cd context-init
 ./install.sh
 ```
 
-`install.sh` symlinks `conductor_init` and `agy_headless` into `~/.local/bin`,
+`install.sh` symlinks `context_init` and `agy_headless` into `~/.local/bin`,
 then warns if that directory is not on your `PATH`, if `python3` is missing, or
 if `agy` is not installed. It never overwrites a real file already sitting at
 either name.
@@ -36,55 +36,62 @@ either name.
 
 ```bash
 cd ~/my-project
-conductor_init --name "My Project"
+context_init --name "My Project"
 ```
 
-That writes `conductor/`, a `tools/archive_track.py` helper, and `CLAUDE.md` +
-`AGENTS.md` routers at the repository root. Existing files are never
-overwritten, so it is safe to run in a repository that already has a
-`CLAUDE.md`, and safe to re-run.
+That writes `context/`, `tools/archive_track.py`, `tools/check_context.py`,
+`.claude/commands/` wrappers, and a `CLAUDE.md` router. Existing files are never
+overwritten, so it is safe to re-run.
 
-Then open an agent and tell it to work through section 5 below — define the
-mission and the safety invariant, record the test command, sequence the
-milestones, draft track 01. That checklist is written as agent instructions, so
-it needs nothing from you beyond answering questions.
+Then open an agent and tell it to work through section 5 below. `example/` in
+this repository is the full output of `context_init --name "Example Project"`.
 
-`example/` in this repository is the full output of
-`conductor_init --name "Example Project"`, committed so you can read what you
-are about to get.
+## Migrating a project from Conductor
+
+There is no migration script. For a small project: rename `conductor/` to
+`context/`; rename every file and directory to snake_case (`current-status.md` to
+`current_status.md`); delete `AGENTS.md`, `templates/` and `reviews/`; move
+old reviews and proposals into `superseded/`; then run `context_init` to fill in
+the missing files (commands, tools, `file_structure.md`) and fix links until
+`python tools/check_context.py` passes.
 
 ## Antigravity and `agy_headless`
 
 `agy_headless` is a non-interactive wrapper around the Antigravity CLI. It takes
 a prompt file and a mode and writes the model's response to a file or stdout,
-with no interactive prompts — which is what makes the Phase 0 and Phase F review
-gates automatable:
+which is what makes Gemini reviews automatable:
 
 ```bash
-agy_headless --mode=readonly --prompt-file=review.md --output=verdict.md
+agy_headless --mode=readonly --model gemini-4-carbon-high --prompt-file=plan_review.md  --output=out.md
+agy_headless --mode=review   --model gemini-4-carbon-high --prompt-file=build_review.md --output=out.md
 ```
 
-`--mode=readonly` prepends a safety preamble that forbids the agent from
-creating, editing or deleting anything, from running destructive git commands,
-and from reading credentials. Use it for every review gate; `--mode=edit` is for
-implementation.
+Modes:
 
-The model names in `conductor/workflow.md` are exactly `agy_headless`'s
-documented `--model` options, so that table is live rather than aspirational.
-Without `agy` on your `PATH` the framework still works — you just run the review
-gates in whatever agent you have, by hand.
+- `--mode=readonly`: inspection only, in the real directory. A safety preamble
+  forbids creating, editing or deleting anything, destructive git commands, and
+  reading credentials. Use it for plan reviews.
+- `--mode=review`: for build reviews, which must run the tests. The wrapper copies
+  `--cwd` to a temporary directory (leaving out `node_modules`, `.venv`, build
+  output and caches; change this with `--copy-exclude`), rewrites the prompt's paths
+  to the copy, and runs the agent there. The agent may install dependencies from
+  the lockfile, build, test and make probe edits. The copy is then deleted
+  (`--keep-copy` keeps it). The real tree is never the working directory, and the
+  wrapper compares `git status`, HEAD and refs of the real repository (and of git
+  repositories nested up to two levels down) before and after, warning on any
+  change.
+- `--mode=edit`: implementation, in the real directory.
 
-## Rough edges
-
-- Archiving a track inserts a narrative entry in `conductor/history.md` but does
-  not update the `Track Index` table that file ships with. Either maintain the
-  table by hand or delete it.
-- Archiving the last track in a `tracks.md` section leaves that section empty
-  rather than writing `None.` back.
+`--timeout` (default 3600 s; exit code 3) kills a stuck run. `--heartbeat`
+(default 60 s) prints "still running" to stderr, because agy writes its answer
+only at the end. Model ids come from `agy models`; the model lists in
+`context/workflow.md` use them. Without `agy` on your `PATH` the framework still
+works: run Claude reviews as subagents, or run the review prompts by hand.
+`tools/review_prompt.py` writes the prompts for either.
 
 ## Regenerating the docs
 
-`conductor_init` is the single source of truth. `README.md` and `example/` are
+`context_init` is the single source of truth. `README.md` and `example/` are
 generated from it:
 
 ```bash
@@ -93,125 +100,129 @@ make check    # fail if either is stale
 ```
 
 Edit `README.head.md` for this preamble, or the template constants inside
-`conductor_init` for anything below the line. Never edit `README.md` directly.
+`context_init` for anything below the line. Never edit `README.md` directly.
 
 ---
 
-# Conductor: Executable Project Management for Agentic Software Engineering
+# Context: File-Based Project Management for Agentic Software Engineering
 
-> **A File-Based Operating System for Autonomous Pair Programming**  
-> *Distilled from 14+ feature tracks, 500+ tests, and hundreds of human-agent collaboration hours.*
+Context keeps the plan, the standing decisions and the review rules in the
+repository, so an agent reads the same things on every run instead of
+rediscovering them from chat. The backbone is:
 
----
+    scope -> review plan -> build -> review build -> close track
 
-## 1. Overview & Philosophy
-
-When pairing with frontier LLMs (Gemini Pro, Claude Opus/Sonnet), standard agile boards fail
-because they live outside the model's context window, and raw chat fails because conversational
-drift silently dilutes safety rules.
-
-**Conductor treats project management as executable prompt engineering.**
-
-It establishes a file-based operating system inside the repository to neutralize the
-**Three Failure Modes of Agentic Coding**:
-
-1. **Context Poisoning**: Mitigated by **Progressive Disclosure** (Tier 1 core context stays under ~1,200 tokens; deep historical references are never loaded by default).
-2. **Hallucinated Scope**: Mitigated by the **Single-Active-Track Invariant** and **Load-Bearing Motivations** (written first; every goal and non-goal must trace back to Motivation).
-3. **Review Drift**: Mitigated by the **Architect -> Builder -> Inspector** division, branch-per-track isolation, and mandatory Phase 0/Phase F review gates.
+Effort goes up front (scoping and plan review) so that building is routine.
 
 ---
 
-## 2. The 3-Tier Architecture & Token Budgets
+## 1. Layout
 
-Every file in Conductor has a strict token budget and purpose:
+Everything lives in `context/`. `CLAUDE.md` at the repository root points at
+`context/index.md`, which lists the required reading.
 
-### Tier 1: Core Context (~1,200 tokens total - ALWAYS READ BEFORE ANY TASK)
-- `conductor/project.md`: Core mission, primary safety invariant (the "Never Ever" rule), and explicit non-goals.
-- `conductor/current-status.md`: Strictly present-tense operational state (what works right now, active test counts).
-- `conductor/tracks.md`: Active router showing which track is open `[x]`, proposed `[ ]`, or paused.
-- `conductor/tracks/<name>.md`: The granular implementation plan for the active track.
+Required reading (every agent, every task):
+- `project.md`: mission, safety invariants, non-goals.
+- `current_status.md`: what works right now. Under 150 words; anything no
+  longer current moves to `history.md` as one line plus a link.
+- `file_structure.md`: short map of where things live.
+- `tracks.md`: which tracks are open or proposed.
+- `workflow.md`: model tiers, lifecycle, review rules.
+- The open track's file, in full.
 
-### Tier 2: Consult On Demand (Read ONLY when the specific task requires it)
-- `conductor/decisions.md`: Standing architectural invariants and non-negotiable system rules (never re-litigate without an explicit track).
-- `conductor/workflow.md`: Rules of engagement, review protocols, testing rules, and model division.
-- `conductor/tech-stack.md`: Languages, runtime flags, dependencies, and environment constraints.
-- `conductor/tools.md`: Commands for test runners, CLI automation, and headless execution (`agy_headless`).
-- `conductor/roadmap.md`: Strategic milestone sequencing (M1..MN).
-- `conductor/reviews/`: Standardized checklists for Phase 0 (pre-review), Phase F (diff review), and scoping conversations.
+On demand: `decisions.md`, `tech_stack.md`, `tools.md`, `roadmap.md`.
+Deep storage (never loaded by default): `history.md`, `archived_tracks/`,
+`deferred/`, `reference/`, `superseded/`.
 
-### Tier 3: Structured Supporting Directories (Deep storage - NEVER loaded by default)
-- `conductor/archived-tracks/`: Shipped track specifications.
-- `conductor/history.md`: Chronological narrative log of shipped milestones.
-- `conductor/deferred/`: Shelved features or experiments with named resumption triggers.
-- `conductor/reference/`: External specifications, research papers, and technical surveys.
-- `conductor/superseded/`: Historical drafts and replaced designs (provenance only).
+Every name is snake_case. There is one document per track
+(`tracks/NN_slug.md`): the plan, the review log and the completion report all
+live in it.
 
 ---
 
-## 3. The Universal Protocols
+## 2. Commands
 
-### 3.1 The Track Lifecycle & Shape
-A **track** (`conductor/tracks/<name>.md`) is the atomic unit of feature development:
-`proposed -> active -> in-review -> done -> archived`
+Each command is plain markdown in `context/commands/<name>.md`, so any agent
+(or a human pasting the file) behaves the same. `.claude/commands/` holds thin
+wrappers so Claude Code offers them as slash commands.
 
-Every track file follows a strict schema:
-1. **Motivation**: Exactly 1 concise paragraph explaining why the track exists and what problem it solves. Written first and load-bearing.
-2. **Implementation Overview**: Exactly 1 concise paragraph detailing architecture and touched subsystems.
-3. **Success Criteria & Invariants**: Measurable goals, explicit non-goals, and safety invariants.
-4. **Complexity Justification**: Rated `Low | Med | High | Very-High` against risk (floored at High if touching bulk ops, privilege boundaries, or unproven algorithms).
-5. **Dependency Check**: Citations to `decisions.md`, past tracks, or code proving every assumption is settled. Unresolved dependencies halt drafting and trigger a scoping conversation.
-6. **Execution Phases**:
-   - **Phase 0**: Pre-Review & Branch Creation (`git checkout -b track-<name>`).
-   - **Phase 1..N**: File-level granular implementation steps.
-   - **Phase T**: Mandatory failure-path and fallback tests (must pass before Phase F).
-   - **Phase F**: Post-Review against `main..HEAD` diff, fast-forward merge (`git merge --ff-only`), and writeup.
+- `/start`: read the required reading, then give a one-sentence summary and up
+  to three recommended next steps. Writes nothing.
+- `/scope <topic>`: clarify the task, run the pre-scope adjacency check,
+  outline an approach, question the user until the motivation and approach are
+  settled, write the plan, then run `/review_plan` until it passes.
+- `/review_plan [track]`: a fresh reviewer checks the plan; repeat until a
+  review has no major corrections.
+- `/build [track]`: implement the approved plan on a track branch, then run
+  `/review_build`, then write the completion report.
+- `/review_build [track]`: a fresh reviewer checks the diff against the plan and
+  runs the full build and test suite itself.
+- `/close_track [track]`: merge, update the context files, archive the track,
+  and consider whether the track suggests improvements to the workflow.
 
-### 3.2 The Model Division (Architect -> Builder -> Inspector)
-- **Scoping & Plan Authoring**: **Gemini 3.1 Pro (High)** digests documentation trees and codebase context using `templates/plan-prompt.md`.
-- **Phase 0 Pre-Review**: **Claude Opus 4.6 (Thinking)** conducts an adversarial review re-deriving the plan from Motivation using `reviews/phase0-review-template.md`. Two consecutive shape halts trigger a scoping conversation.
-- **Implementation & Phase T**: **Gemini 3.8 Flash (High)** / **Claude Sonnet 4.6** executes the approved plan headlessly or interactively on the branch and verifies tests pass.
-- **Phase F Post-Review**: **Gemini 3.1 Pro** / **Claude Opus** inspects `git diff main..HEAD` against the Phase 0 spec via `agy_headless --mode=readonly`.
-
-### 3.3 The Nested Workspace Pattern (For Open-Source Repositories)
-When publishing an open-source tool while keeping conductor planning private:
-- Outer Workspace (`<project>-workspace/`): Private Git repo tracking `conductor/`, `SPEC.md`, review logs, and tools.
-- Inner Package (`<project>-workspace/<repo>/`): Clean public Git repo containing package code, `pyproject.toml`, clean `README.md`, and tests.
+`tools/review_prompt.py plan|build <track file>` writes a reviewer's prompt from
+the command files and numbers the round from the track's Review log.
 
 ---
 
-## 4. CLI Usage: `conductor_init`
+## 3. Model tiers and reviews
 
-### Initializing a New Project
+`workflow.md` lists the model tiers (mini, standard, large) and which tier does
+which step, by the track's complexity (Low, Medium, High, xHigh). All models run
+at high effort. A review is major if the plan or build fails to trace back to
+its motivation, takes the wrong approach, ignores relevant existing code, or is
+ambiguous enough that two builders would diverge. Reviews repeat until one has
+no major corrections. After two reviews with major corrections, the user chooses:
+another round, approval by override (logged in the track's Review log with the
+reason), or reopening scoping (plan) or the plan (build).
+
+Build reviewers must run the build and tests themselves. Gemini plan reviews use
+`agy_headless --mode=readonly`; Gemini build reviews use `agy_headless
+--mode=review`, which runs the agent in a disposable copy of the project.
+
+Track files can open with an optional "Verify assumptions" phase: a table of the
+facts about outside platforms, libraries or APIs that later phases rely on, checked
+against docs or experiments before any code depends on them.
+
+---
+
+## 4. CLI usage: `context_init`
+
 ```bash
-# Run inside your project root or workspace:
-conductor_init --name "My Project Name"
-
-# Or specify a target directory:
-conductor_init --name "My Project Name" --target-dir /path/to/project
+context_init --name "My Project"                  # in the project root
+context_init --name "My Project" --target-dir DIR # or somewhere else
+context_init --name "My Project" --source-repo product  # private context, separate source repo
 ```
 
-### Options
-- `-h, --help`: Print this full Conductor Framework README & Agent Playbook.
-- `--help-short`: Show concise command-line flags and argument syntax.
-- `--name NAME`: Human-readable project name (default: "My Project").
-- `--target-dir PATH`: Directory to initialize (default: current working directory).
+Existing files are never overwritten, so it is safe to re-run.
+
+Options:
+- `-h, --help`: print this README.
+- `--help-short`: concise flag syntax.
+- `--name NAME`: project name (default "My Project").
+- `--target-dir PATH`: directory to initialise (default: current directory).
+- `--source-repo DIR`: two-repo layout. The target becomes a private context repo,
+  and the product lives in its own git repo at `DIR` (inside the target, ignored by
+  the context repo, possibly public). The Git rules, `/build` and `/close_track`
+  change to match:
+  - source-repo code, comments and commit messages never mention tracks, reviews
+    or context files;
+  - the source repo uses a repo-local git identity set by the user;
+  - `/close_track` offers to squash the track into one product-focused commit.
 
 ---
 
-## 5. Agent Post-Initialization Checklist
+## 5. Agent post-initialisation checklist
 
-If an AI agent initializes a repository using `conductor_init`, it MUST immediately execute the following steps:
+An agent that has just run `context_init` must:
 
-1. **Define Core Mission & Safety Floor**:
-   - Open `conductor/project.md` and define the project mission.
-   - Open `conductor/decisions.md` and define Decision 1: the **Primary Safety Invariant** (the catastrophic failure state the tool must NEVER allow: e.g. data loss, silent crashes, or credential leakage).
-2. **Configure Tech Stack & Testing**:
-   - Open `conductor/tech-stack.md` and document language versions, package manager, and dependencies.
-   - Open `conductor/tools.md` and record the exact automated test command (e.g. `pytest`, `cargo test`, `npm test`).
-3. **Sequence Milestones**:
-   - Open `conductor/roadmap.md` and sequence Milestones M1 through MN.
-4. **Draft Track 01**:
-   - Use `conductor/templates/plan-prompt.md` to draft `conductor/tracks/01-scaffolding.md`.
-5. **Conduct Phase 0 Review**:
-   - Use `conductor/reviews/phase0-review-template.md` to sign off on Track 01, cut the first git branch, and begin implementation!
+1. Write `context/project.md` (mission, safety invariants, non-goals) and
+   decision 1 in `context/decisions.md` (the failure the project must never allow).
+2. Fill in `context/tech_stack.md` and the test command in `context/tools.md`.
+3. Sequence milestones in `context/roadmap.md`.
+4. Run `python tools/check_context.py`. It warns about every unfilled stub.
+5. With `--source-repo`: ask the user to run `git -C <DIR> init` and set a
+   repo-local identity there (for a public repo, the project account's noreply
+   address) before its first commit.
+6. Run `/scope` for track 01.
 

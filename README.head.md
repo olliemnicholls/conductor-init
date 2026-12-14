@@ -1,33 +1,33 @@
-# conductor-init
+# context-init
 
-A scaffolder that drops a file-based project-management framework into a
-repository, so an agent reads the same plan, the same standing decisions and the
-same review gates on every invocation instead of rediscovering them from chat.
+A scaffolder that drops a file-based project-management framework, **Context**,
+into a repository, so an agent reads the same plan, the same standing decisions
+and the same review rules on every run instead of rediscovering them from chat.
 One Python script, standard library only, no network access.
 
-This is **not** the Gemini CLI `conductor` extension
-(`github.com/gemini-cli-extensions/conductor`). It borrows that project's
-`conductor/` directory convention and the word "track", and diverges from there:
-flat `tracks/<name>.md` files rather than per-track folders, explicit Tier 1/2/3
-token budgets, and Phase 0 / Phase T / Phase F review gates. The two layouts are
-not compatible — if you have that extension installed, agents will read the
-wrong schema. Pick one.
+The backbone is scope, review plan, build, review build, close track. Humans
+drive it with slash commands (`/start`, `/scope`, `/build`, `/close_track`, ...);
+an agent can run a track start to finish by following the same command files.
+
+Context was formerly called Conductor. It is not the Gemini CLI `conductor`
+extension (`github.com/gemini-cli-extensions/conductor`), which uses a different
+layout. If you have that extension installed, agents may read the wrong schema.
 
 ## Prerequisites
 
-- `python3` — the only hard requirement.
-- `git` — the track lifecycle is branch-per-track.
-- Antigravity (`agy`) — optional, see below.
+- `python3`: the only hard requirement.
+- `git`: the track lifecycle is branch-per-track.
+- Antigravity (`agy`): optional, see below.
 
 ## Install
 
 ```bash
-git clone <this repo> conductor-init
-cd conductor-init
+git clone <this repo> context-init
+cd context-init
 ./install.sh
 ```
 
-`install.sh` symlinks `conductor_init` and `agy_headless` into `~/.local/bin`,
+`install.sh` symlinks `context_init` and `agy_headless` into `~/.local/bin`,
 then warns if that directory is not on your `PATH`, if `python3` is missing, or
 if `agy` is not installed. It never overwrites a real file already sitting at
 either name.
@@ -36,55 +36,62 @@ either name.
 
 ```bash
 cd ~/my-project
-conductor_init --name "My Project"
+context_init --name "My Project"
 ```
 
-That writes `conductor/`, a `tools/archive_track.py` helper, and `CLAUDE.md` +
-`AGENTS.md` routers at the repository root. Existing files are never
-overwritten, so it is safe to run in a repository that already has a
-`CLAUDE.md`, and safe to re-run.
+That writes `context/`, `tools/archive_track.py`, `tools/check_context.py`,
+`.claude/commands/` wrappers, and a `CLAUDE.md` router. Existing files are never
+overwritten, so it is safe to re-run.
 
-Then open an agent and tell it to work through section 5 below — define the
-mission and the safety invariant, record the test command, sequence the
-milestones, draft track 01. That checklist is written as agent instructions, so
-it needs nothing from you beyond answering questions.
+Then open an agent and tell it to work through section 5 below. `example/` in
+this repository is the full output of `context_init --name "Example Project"`.
 
-`example/` in this repository is the full output of
-`conductor_init --name "Example Project"`, committed so you can read what you
-are about to get.
+## Migrating a project from Conductor
+
+There is no migration script. For a small project: rename `conductor/` to
+`context/`; rename every file and directory to snake_case (`current-status.md` to
+`current_status.md`); delete `AGENTS.md`, `templates/` and `reviews/`; move
+old reviews and proposals into `superseded/`; then run `context_init` to fill in
+the missing files (commands, tools, `file_structure.md`) and fix links until
+`python tools/check_context.py` passes.
 
 ## Antigravity and `agy_headless`
 
 `agy_headless` is a non-interactive wrapper around the Antigravity CLI. It takes
 a prompt file and a mode and writes the model's response to a file or stdout,
-with no interactive prompts — which is what makes the Phase 0 and Phase F review
-gates automatable:
+which is what makes Gemini reviews automatable:
 
 ```bash
-agy_headless --mode=readonly --prompt-file=review.md --output=verdict.md
+agy_headless --mode=readonly --model gemini-4-carbon-high --prompt-file=plan_review.md  --output=out.md
+agy_headless --mode=review   --model gemini-4-carbon-high --prompt-file=build_review.md --output=out.md
 ```
 
-`--mode=readonly` prepends a safety preamble that forbids the agent from
-creating, editing or deleting anything, from running destructive git commands,
-and from reading credentials. Use it for every review gate; `--mode=edit` is for
-implementation.
+Modes:
 
-The model names in `conductor/workflow.md` are exactly `agy_headless`'s
-documented `--model` options, so that table is live rather than aspirational.
-Without `agy` on your `PATH` the framework still works — you just run the review
-gates in whatever agent you have, by hand.
+- `--mode=readonly`: inspection only, in the real directory. A safety preamble
+  forbids creating, editing or deleting anything, destructive git commands, and
+  reading credentials. Use it for plan reviews.
+- `--mode=review`: for build reviews, which must run the tests. The wrapper copies
+  `--cwd` to a temporary directory (leaving out `node_modules`, `.venv`, build
+  output and caches; change this with `--copy-exclude`), rewrites the prompt's paths
+  to the copy, and runs the agent there. The agent may install dependencies from
+  the lockfile, build, test and make probe edits. The copy is then deleted
+  (`--keep-copy` keeps it). The real tree is never the working directory, and the
+  wrapper compares `git status`, HEAD and refs of the real repository (and of git
+  repositories nested up to two levels down) before and after, warning on any
+  change.
+- `--mode=edit`: implementation, in the real directory.
 
-## Rough edges
-
-- Archiving a track inserts a narrative entry in `conductor/history.md` but does
-  not update the `Track Index` table that file ships with. Either maintain the
-  table by hand or delete it.
-- Archiving the last track in a `tracks.md` section leaves that section empty
-  rather than writing `None.` back.
+`--timeout` (default 3600 s; exit code 3) kills a stuck run. `--heartbeat`
+(default 60 s) prints "still running" to stderr, because agy writes its answer
+only at the end. Model ids come from `agy models`; the model lists in
+`context/workflow.md` use them. Without `agy` on your `PATH` the framework still
+works: run Claude reviews as subagents, or run the review prompts by hand.
+`tools/review_prompt.py` writes the prompts for either.
 
 ## Regenerating the docs
 
-`conductor_init` is the single source of truth. `README.md` and `example/` are
+`context_init` is the single source of truth. `README.md` and `example/` are
 generated from it:
 
 ```bash
@@ -93,7 +100,7 @@ make check    # fail if either is stale
 ```
 
 Edit `README.head.md` for this preamble, or the template constants inside
-`conductor_init` for anything below the line. Never edit `README.md` directly.
+`context_init` for anything below the line. Never edit `README.md` directly.
 
 ---
 

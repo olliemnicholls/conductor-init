@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Symlink conductor_init and agy_headless into ~/.local/bin, then check the
+# Symlink context_init and agy_headless into ~/.local/bin, then check the
 # things that actually go wrong: python3 missing, the bin dir not on PATH, and
 # agy not installed.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TARGET="${CONDUCTOR_BIN_DIR:-$HOME/.local/bin}"
+TARGET="${CONTEXT_BIN_DIR:-$HOME/.local/bin}"
 
 mkdir -p "$TARGET"
 
@@ -21,7 +21,7 @@ link() {
 }
 
 echo "Installing into $TARGET"
-link "$REPO/conductor_init" conductor_init
+link "$REPO/context_init" context_init
 link "$REPO/bin/agy_headless" agy_headless
 echo
 
@@ -45,9 +45,9 @@ if command -v agy >/dev/null 2>&1; then
   echo "  ok    agy at $(command -v agy)"
 else
   echo "  WARN  agy (Antigravity CLI) not found."
-  echo "        conductor_init itself works without it, but the Phase 0 and"
-  echo "        Phase F review gates call agy_headless, which shells out to agy."
+  echo "        context_init itself works without it, but Gemini"
+  echo "        reviews call agy_headless, which shells out to agy."
 fi
 
 echo
-echo "Done. Start with:  conductor_init --help"
+echo "Done. Start with:  context_init --help"
